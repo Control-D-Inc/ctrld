@@ -2782,6 +2782,21 @@ func noticeWritingControlDConfig() error {
 // deactivationPinInvalidExitCode indicates exit code due to invalid pin code.
 const deactivationPinInvalidExitCode = 126
 
+// deactivationPinUnverifiableExitCode indicates the deactivation pin could not
+// be checked because the Control D API never answered this run. It is not 126
+// so a caller such as the desktop app does not ask for a PIN the endpoint may
+// not have: no PIN typed now can succeed until the API is reachable.
+const deactivationPinUnverifiableExitCode = 125
+
+// deactivationPinExitCode returns the CLI exit code for a failed deactivation
+// pin check.
+func deactivationPinExitCode(err error) int {
+	if errors.Is(err, errUnverifiableDeactivationPin) {
+		return deactivationPinUnverifiableExitCode
+	}
+	return deactivationPinInvalidExitCode
+}
+
 // errInvalidDeactivationPin indicates that the deactivation pin is invalid.
 var errInvalidDeactivationPin = errors.New("deactivation pin is invalid")
 

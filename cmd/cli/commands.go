@@ -510,7 +510,7 @@ NOTE: running "ctrld start" without any arguments will start already installed c
 			// If pin code was set, do not allow running start command.
 			if isCtrldRunning {
 				if err := checkDeactivationPin(s, nil); isCheckDeactivationPinErr(err) {
-					os.Exit(deactivationPinInvalidExitCode)
+					os.Exit(deactivationPinExitCode(err))
 				}
 				currentIface = runningIface(s)
 				mainLog.Load().Debug().Msgf("current interface on start: %v", currentIface)
@@ -990,7 +990,7 @@ func initStopCmd() *cobra.Command {
 			}
 
 			if err := checkDeactivationPin(s, nil); isCheckDeactivationPinErr(err) {
-				os.Exit(deactivationPinInvalidExitCode)
+				os.Exit(deactivationPinExitCode(err))
 			}
 			if doTasks([]task{{s.Stop, true, "Stop"}}) {
 				if router.WaitProcessExited() {
@@ -1338,7 +1338,7 @@ NOTE: Uninstalling will set DNS to values provided by DHCP.`,
 				p.requiredMultiNICsConfig = ir.All
 			}
 			if err := checkDeactivationPin(s, nil); isCheckDeactivationPinErr(err) {
-				os.Exit(deactivationPinInvalidExitCode)
+				os.Exit(deactivationPinExitCode(err))
 			}
 			uninstall(p, s)
 			if cleanup {

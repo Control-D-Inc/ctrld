@@ -241,6 +241,22 @@ func TestUnverifiableDeactivationPinIsARefusal(t *testing.T) {
 	}
 }
 
+// An unverifiable PIN must exit with its own code, so a caller does not ask for
+// a PIN the endpoint may not have. The other refusals keep 126.
+func TestUnverifiableDeactivationPinHasItsOwnExitCode(t *testing.T) {
+	if got := deactivationPinExitCode(errUnverifiableDeactivationPin); got != deactivationPinUnverifiableExitCode {
+		t.Fatalf("unverifiable PIN exit code = %d, want %d", got, deactivationPinUnverifiableExitCode)
+	}
+	if deactivationPinUnverifiableExitCode == deactivationPinInvalidExitCode {
+		t.Fatal("unverifiable PIN shares the invalid PIN exit code")
+	}
+	for _, err := range []error{errInvalidDeactivationPin, errRequiredDeactivationPin, errTooManyDeactivationPin} {
+		if got := deactivationPinExitCode(err); got != deactivationPinInvalidExitCode {
+			t.Errorf("%v: exit code = %d, want %d", err, got, deactivationPinInvalidExitCode)
+		}
+	}
+}
+
 // TestManagedMarkerDoesNotOutliveItsConfig covers the provenance residual: a
 // marker naming only the identity survives the file it vouched for, so a
 // previously managed host whose config goes missing regenerates the seeded

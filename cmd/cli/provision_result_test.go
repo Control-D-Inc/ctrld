@@ -40,11 +40,12 @@ func TestProvisionCodesMapToOneStageAndInRangeExit(t *testing.T) {
 		provisionStageService:   {50, 59},
 	}
 	reservedExits := map[int]string{
-		statusExitRunning:              "ctrld status running",
-		statusExitStopped:              "ctrld status stopped",
-		statusExitUnknown:              "ctrld status unknown",
-		statusExitNotReady:             "ctrld status not ready",
-		deactivationPinInvalidExitCode: "deactivation pin invalid",
+		statusExitRunning:                   "ctrld status running",
+		statusExitStopped:                   "ctrld status stopped",
+		statusExitUnknown:                   "ctrld status unknown",
+		statusExitNotReady:                  "ctrld status not ready",
+		deactivationPinInvalidExitCode:      "deactivation pin invalid",
+		deactivationPinUnverifiableExitCode: "deactivation pin unverifiable",
 	}
 	seenExits := make(map[int]provisionFailureCode)
 	for _, code := range allProvisionFailureCodes {
