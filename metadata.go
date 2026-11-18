@@ -30,7 +30,7 @@ var getChassisInfoFn = system.GetChassisInfo
 const (
 	usernameNone    = iota // omit username
 	usernameSession        // username only from an active login session
-	usernameFull           // username with account-list fallbacks, or "unknown"
+	usernameFull           // username from DiscoverMainUser; omitted when it returns ""
 )
 
 var (
@@ -69,7 +69,9 @@ func systemMetadata(ctx context.Context, usernameMode int) map[string]string {
 	m[metadataChassisTypeKey], m[metadataChassisVendorKey] = chassisValues()
 	switch usernameMode {
 	case usernameFull:
-		m[metadataUsernameKey] = discoverMainUserFn(ctx)
+		if user := discoverMainUserFn(ctx); user != "" {
+			m[metadataUsernameKey] = user
+		}
 	case usernameSession:
 		if user := discoverSessionUserFn(ctx); user != "" {
 			m[metadataUsernameKey] = user

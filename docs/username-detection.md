@@ -47,11 +47,13 @@ ctrld implements a multi-tier, deterministic username detection system through t
 ### Windows (`discover_user_windows.go`)
 
 **Detection chain:**
-1. **Active console session** (`WTSGetActiveConsoleSessionId` + `WTSQuerySessionInformation`) - Direct Windows API for active user
-2. **Registry admin preference** - Scan `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList`, prefer Administrators group members
-3. **Lowest RID fallback** - From ProfileList, select user with RID ≥ 1000 and lowest RID
+1. **Active console session** (`WTSEnumerateSessions` + `WTSQuerySessionInformation`): the active session attached to the physical console (`WTSGetActiveConsoleSessionId`)
+2. **Active remote session**: when nobody is active at the console, the active RDP session with the lowest session ID. Disconnected and idle sessions are skipped.
+3. **Invoking account** (provisioning only): the account of the process token, when its SID is a user account (`S-1-5-21-...`) and not SYSTEM, LOCAL SERVICE, NETWORK SERVICE or a service SID. This covers `ctrld start --cd-org` from an SSH session, which has no interactive session.
 
-**Rationale**: Windows has well-defined APIs for session management. Registry ProfileList provides a complete view of all user accounts when no active session exists.
+When none of these finds a user, `username` is omitted. Windows does not guess from the registry `ProfileList`: a profile on disk shows that an account signed in once, not who uses the computer now, and lowest-RID ordering is meaningless across local and domain accounts.
+
+The reported name has no domain part (`azazel`, not `AD\azazel`). Domain membership is reported separately in `domain_or_workgroup` and `domain`.
 
 ### Other Platforms (`discover_user_others.go`)
 
@@ -105,13 +107,13 @@ System metadata (OS, chassis, username, domain) is sent to the Control D API via
 | Runtime self-uninstall check | ✅ Lightweight | ❌ No |
 | Runtime deactivation pin refresh | ✅ Lightweight | ❌ No |
 
-Provisioning runs the full `DiscoverMainUser` chain. Each managed daemon start runs only the active-session part of that chain (`SystemMetadataStartup`): the console user on macOS, the active console session on Windows, or an active `loginctl` user on Linux. The daemon usually starts at boot, before anyone logs in. When no session user is found, the start omits `username`, and the API keeps the stored value instead of replacing it with an account-list guess or `"unknown"`. Full daemon-start metadata also includes the supported hostname hints. Periodic, forced, self-uninstall, deactivation-PIN, and restart validation requests use `SystemMetadataRuntime()` and omit username discovery and hostname hints.
+Provisioning runs the full `DiscoverMainUser` chain. Each managed daemon start runs only the active-session part of that chain (`SystemMetadataStartup`): the console user on macOS, the active console or remote session on Windows, or an active `loginctl` user on Linux. The daemon usually starts at boot, before anyone logs in. When no session user is found, the start omits `username`, and the API keeps the stored value instead of replacing it with an account-list guess or `"unknown"`. Full daemon-start metadata also includes the supported hostname hints. Periodic, forced, self-uninstall, deactivation-PIN, and restart validation requests use `SystemMetadataRuntime()` and omit username discovery and hostname hints.
 
 A `--cd-org` install therefore sends two full snapshots: the token exchange (`cdUIDFromProvToken`), then the first check-in of the daemon that `start` launches with `--cd=<uid>`. Full discovery runs for the first and session discovery for the second. The API merges metadata objects, so the second snapshot does not erase fields from the first.
 
 The mobile library starts through `processCDFlags` too. On iOS, ctrld runs no discovery at all, because the iOS sandbox does not let an app start a process. The iOS metadata has empty chassis values, `domain_or_workgroup` `"false"`, and an empty `domain`. It has no `username` key on any request, and that includes the token exchange. The `os` value comes from `kern.osproductversion`, and the only hostname hint is `hostname_os.Hostname`. Android has no `loginctl` session, so session discovery finds no user there, and the Android start omits `username`.
 
-### Host metadata wire contract (version 2)
+### Host metadata wire contract (version 3)
 
 Every managed `/utility` request body carries `uid`, an optional `client_id`, and `metadata`. `metadata` is a JSON object of string values, or `null` when the caller supplies none. `UpdateCustomLastFailed` sends `null`, which the API treats as metadata omitted. All resolver-config callers supply metadata.
 
@@ -122,7 +124,7 @@ Columns: **Provisioning** is the `--cd-org` token exchange; **Start** is the fir
 | `os` | `osinfo` (`kern.osproductversion` on iOS) | All | ✅ | ✅ | ✅ | Always present |
 | `chassis_type` | `system.GetChassisInfo` (macOS model identifier) | All (always `""` on iOS) | ✅ | ✅ | ✅ | `""` |
 | `chassis_vendor` | `system.GetChassisInfo` (`Apple Inc.` on macOS) | All (always `""` on iOS) | ✅ | ✅ | ✅ | `""` |
-| `username` | Provisioning: `DiscoverMainUser`. Start: active login session only | All except iOS | ✅ | ⚠️ Session user only | ❌ | Provisioning: `"unknown"`. Start: key omitted. iOS: key omitted on every request |
+| `username` | Provisioning: `DiscoverMainUser`. Start: active login session only | All except iOS | ✅ | ⚠️ Session user only | ❌ | Provisioning: `"unknown"` on macOS and Linux, key omitted on Windows. Start: key omitted. iOS: key omitted on every request |
 | `domain_or_workgroup` | Windows domain-join status | Windows; `"false"` elsewhere | ✅ | ✅ | ✅ | `"false"` |
 | `domain` | Active Directory domain | Windows; `""` elsewhere | ✅ | ✅ | ✅ | `""` |
 | `hostname_ComputerName` | `scutil --get ComputerName` | macOS only | ✅ | ✅ | ❌ | Key omitted |
@@ -130,7 +132,7 @@ Columns: **Provisioning** is the `--cd-org` token exchange; **Start** is the fir
 | `hostname_HostName` | `scutil --get HostName` | macOS only | ✅ | ✅ | ❌ | Key omitted |
 | `hostname_os.Hostname` | `os.Hostname()` | All | ✅ | ✅ | ❌ | Key omitted |
 
-The API accepts only these ten keys. It ignores unknown keys, non-string values, and any value longer than 255 bytes, field by field, without failing the request. An omitted key keeps the stored value and a present empty string clears it. The server side of this contract is [`docs/ctrld-utility-host-metadata.md` in controld-api](https://gitlab.int.windscribe.com/controld/backend/api/-/blob/master/docs/ctrld-utility-host-metadata.md). Bump the version above when a key, its platforms, or its unavailable value changes. Version 2 changed the iOS values: no `username` key on any request, always empty chassis values, and the `os` version from `kern.osproductversion`.
+The API accepts only these ten keys. It ignores unknown keys, non-string values, and any value longer than 255 bytes, field by field, without failing the request. An omitted key keeps the stored value and a present empty string clears it. The server side of this contract is [`docs/ctrld-utility-host-metadata.md` in controld-api](https://gitlab.int.windscribe.com/controld/backend/api/-/blob/master/docs/ctrld-utility-host-metadata.md). Bump the version above when a key, its platforms, or its unavailable value changes. Version 2 changed the iOS values: no `username` key on any request, always empty chassis values, and the `os` version from `kern.osproductversion`. Version 3 omits `username` on Windows provisioning when no user is found, instead of sending a registry guess or `"unknown"`.
 
 ### Runtime metadata (`SystemMetadataRuntime`)
 

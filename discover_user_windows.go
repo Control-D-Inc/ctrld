@@ -4,13 +4,9 @@ package ctrld
 
 import (
 	"context"
-	"strconv"
-	"strings"
-	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
-	"golang.org/x/sys/windows/registry"
 )
 
 var (
@@ -23,278 +19,112 @@ const (
 	WTSUserName = 5
 )
 
-// DiscoverMainUser attempts to find the primary user on Windows systems.
-// This is designed to work reliably under RMM deployments where traditional
-// environment variables and session detection may not be available.
+// DiscoverMainUser returns the user to report at provisioning, or "" when no
+// person can be identified with confidence. It checks, in order:
 //
-// Priority chain (deterministic, lowest RID wins among candidates):
-// 1. Active console session user via WTSGetActiveConsoleSessionId
-// 2. Registry ProfileList scan for Administrators group members
-// 3. Fallback to lowest RID from ProfileList
+//  1. the active session at the physical console;
+//  2. an active remote (RDP) session;
+//  3. the account that runs this process, if it is a person and not SYSTEM or
+//     a service account. This covers `ctrld start` from an SSH session, where
+//     Windows has no interactive session for the user.
+//
+// It never guesses from the list of profiles on disk: a profile shows that an
+// account signed in once, not who uses the computer now. The returned name has
+// no domain part; the domain is reported separately.
 func DiscoverMainUser(ctx context.Context) string {
-	logger := ProxyLogger.Load()
-
-	// Method 1: the active console session user.
 	if user := discoverSessionUser(ctx); user != "" {
 		return user
 	}
 
-	// Method 2: Scan registry for admin users
-	logger.Debug().Msg("attempting to discover user via registry with admin preference")
-	if user := getRegistryUserWithAdminPreference(ctx); user != "" {
-		logger.Debug().Str("method", "registry+admin").Str("user", user).Msg("found admin user via registry")
-		return user
-	}
-
-	// Method 3: Fallback to lowest RID from registry
-	logger.Debug().Msg("attempting to discover user via registry lowest RID")
-	if user := getLowestRegistryUser(ctx); user != "" {
-		logger.Debug().Str("method", "registry").Str("user", user).Msg("found user via registry")
-		return user
-	}
-
-	logger.Debug().Msg("all user discovery methods failed")
-	return "unknown"
-}
-
-// discoverSessionUser returns the user of an active login session, or "" when
-// nobody is logged in. It never falls back to a guess from the account list.
-func discoverSessionUser(ctx context.Context) string {
 	logger := ProxyLogger.Load()
-
-	// Method 1: Check active console session
-	logger.Debug().Msg("attempting to discover user via active console session")
-	if user := getActiveConsoleUser(ctx); user != "" {
-		logger.Debug().Str("method", "console").Str("user", user).Msg("found user via active console session")
+	user, isPerson := processAccount()
+	if isPerson && user != "" {
+		logger.Debug().Str("method", "invoking account").Msg("found user")
 		return user
 	}
-
+	logger.Debug().Msg("invoking account is not a person; username omitted")
 	return ""
 }
 
-// getActiveConsoleUser gets the username of the active console session
-func getActiveConsoleUser(ctx context.Context) string {
-	// WTSGetActiveConsoleSessionId is exported by kernel32.dll, not wtsapi32.dll.
-	sessionId := windows.WTSGetActiveConsoleSessionId()
-	if sessionId == 0xFFFFFFFF { // Invalid session
-		ProxyLogger.Load().Debug().Msg("no active console session found")
+// discoverSessionUser returns the user of the active console session, or else
+// of an active remote session, or "" when nobody is signed in. It never falls
+// back to a guess from the account list.
+func discoverSessionUser(ctx context.Context) string {
+	logger := ProxyLogger.Load()
+
+	logger.Debug().Msg("attempting to discover user via active login sessions")
+	sessions, err := loginSessions()
+	if err != nil {
+		logger.Debug().Err(err).Msg("failed to list login sessions")
 		return ""
 	}
+	user, method := pickSessionUser(sessions, windows.WTSGetActiveConsoleSessionId())
+	if user == "" {
+		logger.Debug().Msg("no active login session found")
+		return ""
+	}
+	logger.Debug().Str("method", method).Msg("found user via active login session")
+	return user
+}
 
+// loginSessions lists the Terminal Services sessions of this computer with
+// the user signed in to each.
+func loginSessions() ([]loginSession, error) {
+	var info *windows.WTS_SESSION_INFO
+	var count uint32
+	if err := windows.WTSEnumerateSessions(0, 0, 1, &info, &count); err != nil {
+		return nil, err
+	}
+	defer windows.WTSFreeMemory(uintptr(unsafe.Pointer(info)))
+
+	sessions := make([]loginSession, 0, count)
+	for _, s := range unsafe.Slice(info, count) {
+		ls := loginSession{id: s.SessionID, state: s.State}
+		if s.State == wtsActive {
+			ls.user = sessionUserName(s.SessionID)
+		}
+		sessions = append(sessions, ls)
+	}
+	return sessions, nil
+}
+
+// sessionUserName returns the user name of one session, or "" when the
+// session has no user or the query fails.
+func sessionUserName(sessionID uint32) string {
+	if err := procWTSQuerySessionInformation.Find(); err != nil {
+		return ""
+	}
 	var buffer uintptr
 	var bytesReturned uint32
-
-	if err := procWTSQuerySessionInformation.Find(); err != nil {
-		ProxyLogger.Load().Debug().Err(err).Msg("WTSQuerySessionInformationW not available")
-		return ""
-	}
 	ret, _, _ := procWTSQuerySessionInformation.Call(
 		0, // WTS_CURRENT_SERVER_HANDLE
-		uintptr(sessionId),
+		uintptr(sessionID),
 		uintptr(WTSUserName),
 		uintptr(unsafe.Pointer(&buffer)),
 		uintptr(unsafe.Pointer(&bytesReturned)),
 	)
-
 	if ret == 0 {
-		ProxyLogger.Load().Debug().Msg("failed to query session information")
 		return ""
 	}
 	defer procWTSFreeMemory.Call(buffer)
-
-	// Convert buffer to string
-	username := windows.UTF16PtrToString((*uint16)(unsafe.Pointer(buffer)))
-	if username == "" {
-		return ""
-	}
-
-	return username
+	return windows.UTF16PtrToString((*uint16)(unsafe.Pointer(buffer)))
 }
 
-// getRegistryUserWithAdminPreference scans registry profiles and prefers admin users
-func getRegistryUserWithAdminPreference(ctx context.Context) string {
-	profiles := getRegistryProfiles()
-	if len(profiles) == 0 {
-		return ""
-	}
-
-	var adminProfiles []registryProfile
-	var regularProfiles []registryProfile
-
-	// Separate admin and regular users
-	for _, profile := range profiles {
-		if isUserInAdministratorsGroup(profile.username) {
-			adminProfiles = append(adminProfiles, profile)
-		} else {
-			regularProfiles = append(regularProfiles, profile)
-		}
-	}
-
-	// Prefer admin users, then regular users
-	candidates := adminProfiles
-	if len(candidates) == 0 {
-		candidates = regularProfiles
-	}
-
-	if len(candidates) == 0 {
-		return ""
-	}
-
-	// Return user with lowest RID (deterministic choice)
-	lowestRID := candidates[0].rid
-	result := candidates[0].username
-
-	for _, candidate := range candidates[1:] {
-		if candidate.rid < lowestRID {
-			lowestRID = candidate.rid
-			result = candidate.username
-		}
-	}
-
-	return result
-}
-
-// getLowestRegistryUser returns the user with lowest RID from registry
-func getLowestRegistryUser(ctx context.Context) string {
-	profiles := getRegistryProfiles()
-	if len(profiles) == 0 {
-		return ""
-	}
-
-	// Return user with lowest RID (deterministic choice)
-	lowestRID := profiles[0].rid
-	result := profiles[0].username
-
-	for _, profile := range profiles[1:] {
-		if profile.rid < lowestRID {
-			lowestRID = profile.rid
-			result = profile.username
-		}
-	}
-
-	return result
-}
-
-type registryProfile struct {
-	username string
-	rid      uint32
-	sid      string
-}
-
-// getRegistryProfiles scans the registry ProfileList for user profiles
-func getRegistryProfiles() []registryProfile {
-	key, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList`, registry.ENUMERATE_SUB_KEYS)
+// processAccount returns the account name of this process's token, without
+// the domain, and whether the account is a person rather than SYSTEM or a
+// service account.
+func processAccount() (name string, isPerson bool) {
+	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
-		ProxyLogger.Load().Debug().Err(err).Msg("failed to open ProfileList registry key")
-		return nil
+		return "", false
 	}
-	defer key.Close()
-
-	subkeys, err := key.ReadSubKeyNames(-1)
+	sid := tu.User.Sid
+	if !isPersonAccountSID(sid.String()) {
+		return "", false
+	}
+	account, _, _, err := sid.LookupAccount("")
 	if err != nil {
-		ProxyLogger.Load().Debug().Err(err).Msg("failed to read ProfileList subkeys")
-		return nil
+		return "", false
 	}
-
-	var profiles []registryProfile
-
-	for _, subkey := range subkeys {
-		// Only process SIDs that start with S-1-5-21 (domain/local user accounts)
-		if !strings.HasPrefix(subkey, "S-1-5-21-") {
-			continue
-		}
-
-		profileKey, err := registry.OpenKey(key, subkey, registry.QUERY_VALUE)
-		if err != nil {
-			continue
-		}
-
-		profileImagePath, _, err := profileKey.GetStringValue("ProfileImagePath")
-		profileKey.Close()
-		if err != nil {
-			continue
-		}
-
-		// Extract username from profile path (e.g., C:\Users\username)
-		pathParts := strings.Split(profileImagePath, `\`)
-		if len(pathParts) == 0 {
-			continue
-		}
-		username := pathParts[len(pathParts)-1]
-
-		// Extract RID from SID (last component after final hyphen)
-		sidParts := strings.Split(subkey, "-")
-		if len(sidParts) == 0 {
-			continue
-		}
-		ridStr := sidParts[len(sidParts)-1]
-		rid, err := strconv.ParseUint(ridStr, 10, 32)
-		if err != nil {
-			continue
-		}
-
-		// Only consider regular users (RID >= 1000, excludes built-in accounts).
-		// rid == 500 is the default Administrator account (DOMAIN_USER_RID_ADMIN).
-		// See: https://learn.microsoft.com/en-us/windows/win32/secauthz/well-known-sids
-		if rid == 500 || rid >= 1000 {
-			profiles = append(profiles, registryProfile{
-				username: username,
-				rid:      uint32(rid),
-				sid:      subkey,
-			})
-		}
-	}
-
-	return profiles
-}
-
-// isUserInAdministratorsGroup checks if a user is in the Administrators group
-func isUserInAdministratorsGroup(username string) bool {
-	// Open the user account
-	usernamePtr, err := syscall.UTF16PtrFromString(username)
-	if err != nil {
-		return false
-	}
-
-	var userSID *windows.SID
-	var domain *uint16
-	var userSIDSize, domainSize uint32
-	var use uint32
-
-	// First call to get buffer sizes
-	err = windows.LookupAccountName(nil, usernamePtr, userSID, &userSIDSize, domain, &domainSize, &use)
-	if err != nil && err != windows.ERROR_INSUFFICIENT_BUFFER {
-		return false
-	}
-
-	// Allocate buffers and make actual call
-	userSID = (*windows.SID)(unsafe.Pointer(&make([]byte, userSIDSize)[0]))
-	domain = (*uint16)(unsafe.Pointer(&make([]uint16, domainSize)[0]))
-
-	err = windows.LookupAccountName(nil, usernamePtr, userSID, &userSIDSize, domain, &domainSize, &use)
-	if err != nil {
-		return false
-	}
-
-	// Check if user is member of Administrators group (S-1-5-32-544)
-	adminSID, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
-	if err != nil {
-		return false
-	}
-
-	// Open user token (this is a simplified check)
-	var token windows.Token
-	err = windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &token)
-	if err != nil {
-		return false
-	}
-	defer token.Close()
-
-	// Check group membership
-	member, err := token.IsMember(adminSID)
-	if err != nil {
-		return false
-	}
-
-	return member
+	return account, true
 }
