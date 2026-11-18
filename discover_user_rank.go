@@ -15,11 +15,11 @@ type loginSession struct {
 const wtsActive = 0
 
 // pickSessionUser returns the user of the active session at the physical
-// console, or else the user of the active remote session with the lowest ID.
-// Disconnected, idle and listener sessions and sessions with no user are
-// skipped. method names the source for debug logs; it is "" when no session
-// qualifies.
-func pickSessionUser(sessions []loginSession, consoleID uint32) (user, method string) {
+// console. With allowRemote it falls back to the user of the active remote
+// session with the lowest ID. Disconnected, idle and listener sessions and
+// sessions with no user are skipped. method names the source for debug logs;
+// it is "" when no session qualifies.
+func pickSessionUser(sessions []loginSession, consoleID uint32, allowRemote bool) (user, method string) {
 	var remote *loginSession
 	for i := range sessions {
 		s := &sessions[i]
@@ -33,7 +33,7 @@ func pickSessionUser(sessions []loginSession, consoleID uint32) (user, method st
 			remote = s
 		}
 	}
-	if remote != nil {
+	if allowRemote && remote != nil {
 		return remote.user, "remote session"
 	}
 	return "", ""
@@ -45,4 +45,12 @@ func pickSessionUser(sessions []loginSession, consoleID uint32) (user, method st
 // identities return false.
 func isPersonAccountSID(sid string) bool {
 	return strings.HasPrefix(sid, "S-1-5-21-")
+}
+
+// isPersonAccount reports whether the account with this SID and name is a
+// person: a user account SID whose name does not end in "$". Managed service
+// accounts (gMSA, sMSA) and computer accounts have S-1-5-21 SIDs too, but
+// their names end in "$".
+func isPersonAccount(sid, name string) bool {
+	return isPersonAccountSID(sid) && name != "" && !strings.HasSuffix(name, "$")
 }

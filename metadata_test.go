@@ -58,13 +58,9 @@ func TestSystemMetadataUsernameScope(t *testing.T) {
 	})
 
 	t.Run("provisioning omits username when discovery finds nobody", func(t *testing.T) {
+		prev := discoverMainUserFn
+		t.Cleanup(func() { discoverMainUserFn = prev })
 		discoverMainUserFn = func(context.Context) string { return "" }
-		t.Cleanup(func() {
-			discoverMainUserFn = func(context.Context) string {
-				mainCalls++
-				return "lowest-uid-guess"
-			}
-		})
 		if v, ok := SystemMetadata(context.Background())[metadataUsernameKey]; ok {
 			t.Errorf("provisioning metadata sent username %q with no user found; the API would store it", v)
 		}

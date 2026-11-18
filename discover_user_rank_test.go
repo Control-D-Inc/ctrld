@@ -46,9 +46,18 @@ func TestPickSessionUser(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			user, method := pickSessionUser(tt.sessions, console)
+			user, method := pickSessionUser(tt.sessions, console, true)
 			if user != tt.wantUser || method != tt.wantMethod {
-				t.Errorf("pickSessionUser() = (%q, %q), want (%q, %q)", user, method, tt.wantUser, tt.wantMethod)
+				t.Errorf("pickSessionUser(allowRemote) = (%q, %q), want (%q, %q)", user, method, tt.wantUser, tt.wantMethod)
+			}
+			// Without remote sessions only a console result survives.
+			wantUser, wantMethod := tt.wantUser, tt.wantMethod
+			if wantMethod != "console" {
+				wantUser, wantMethod = "", ""
+			}
+			user, method = pickSessionUser(tt.sessions, console, false)
+			if user != wantUser || method != wantMethod {
+				t.Errorf("pickSessionUser(console only) = (%q, %q), want (%q, %q)", user, method, wantUser, wantMethod)
 			}
 		})
 	}
@@ -67,6 +76,25 @@ func TestIsPersonAccountSID(t *testing.T) {
 	} {
 		if got := isPersonAccountSID(sid); got != want {
 			t.Errorf("isPersonAccountSID(%q) = %v, want %v", sid, got, want)
+		}
+	}
+}
+
+func TestIsPersonAccount(t *testing.T) {
+	const user = "S-1-5-21-1004336348-1177238915-682003330-1105"
+	for _, tt := range []struct {
+		sid, name string
+		want      bool
+	}{
+		{user, "azazel", true},
+		{user, "svc-deploy$", false}, // group or standalone managed service account
+		{user, "WS01$", false},       // computer account
+		{user, "", false},
+		{"S-1-5-18", "SYSTEM", false},
+		{"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", "ctrld", false},
+	} {
+		if got := isPersonAccount(tt.sid, tt.name); got != tt.want {
+			t.Errorf("isPersonAccount(%q, %q) = %v, want %v", tt.sid, tt.name, got, tt.want)
 		}
 	}
 }

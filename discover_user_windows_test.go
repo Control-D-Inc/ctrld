@@ -26,8 +26,8 @@ func TestConsoleSessionProceduresResolve(t *testing.T) {
 }
 
 // discoverSessionUser must agree with Windows' own view of the sessions, as
-// shown by `query user`: the user of the active "console" row, or else of the
-// active remote row with the lowest session ID, or no user when neither exists.
+// shown by `query user`: the user of the active "console" row, or no user
+// when there is none. Remote rows never count at daemon start.
 func TestDiscoverSessionUserMatchesQueryUser(t *testing.T) {
 	quser, err := exec.LookPath("quser.exe")
 	if err != nil {
@@ -55,7 +55,7 @@ func TestDiscoverSessionUserMatchesQueryUser(t *testing.T) {
 		}
 		sessions = append(sessions, loginSession{id: uint32(id), state: wtsActive, user: f[0]})
 	}
-	want, _ := pickSessionUser(sessions, consoleID)
+	want, _ := pickSessionUser(sessions, consoleID, false)
 	got := discoverSessionUser(context.Background())
 	if !strings.EqualFold(got, want) {
 		t.Fatalf("discoverSessionUser() = %q, want %q (quser output: %q)", got, want, out)
@@ -76,7 +76,7 @@ func TestProcessAccountMatchesWhoami(t *testing.T) {
 	}
 	qualified, sid := strings.Trim(f[0], `"`), strings.Trim(f[1], `"`)
 	wantName := qualified[strings.LastIndex(qualified, `\`)+1:]
-	wantPerson := isPersonAccountSID(sid)
+	wantPerson := isPersonAccount(sid, wantName)
 
 	name, isPerson := processAccount()
 	if isPerson != wantPerson {

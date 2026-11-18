@@ -20,7 +20,7 @@ ctrld implements a multi-tier, deterministic username detection system through t
 
 1. **Deterministic selection**: No randomness - always returns the same result for the same system state
 2. **Priority chain**: Multiple detection methods with clear fallback order
-3. **Lowest UID/RID wins**: Among multiple candidates, select the user with the lowest identifier (typically the first user created)
+3. **Lowest UID wins (macOS and Linux)**: Among multiple candidates, select the user with the lowest identifier (typically the first user created). Windows does not rank accounts; it reports only a signed-in or installing user (see below)
 4. **Fast execution**: All operations complete in <100ms using local system resources
 5. **Debug logging**: Each decision point logs its rationale for troubleshooting
 
@@ -48,8 +48,10 @@ ctrld implements a multi-tier, deterministic username detection system through t
 
 **Detection chain:**
 1. **Active console session** (`WTSEnumerateSessions` + `WTSQuerySessionInformation`): the active session attached to the physical console (`WTSGetActiveConsoleSessionId`)
-2. **Active remote session**: when nobody is active at the console, the active RDP session with the lowest session ID. Disconnected and idle sessions are skipped.
-3. **Invoking account** (provisioning only): the account of the process token, when its SID is a user account (`S-1-5-21-...`) and not SYSTEM, LOCAL SERVICE, NETWORK SERVICE or a service SID. This covers `ctrld start --cd-org` from an SSH session, which has no interactive session.
+2. **Active remote session** (provisioning only): when nobody is active at the console, the active RDP session with the lowest session ID. Disconnected and idle sessions are skipped.
+3. **Invoking account** (provisioning only): the account of the process token, when its SID is a user account (`S-1-5-21-...`) and not SYSTEM, LOCAL SERVICE, NETWORK SERVICE, a service SID, or a managed service or computer account (a name ending in `$`). This covers `ctrld start --cd-org` from an SSH session, which has no interactive session.
+
+Each daemon start uses only step 1. A value sent at start replaces the stored one, so an RDP session there would re-tag the computer to a helpdesk technician who is remoted in, or flip between users on a shared server.
 
 When none of these finds a user, `username` is omitted. Windows does not guess from the registry `ProfileList`: a profile on disk shows that an account signed in once, not who uses the computer now, and lowest-RID ordering is meaningless across local and domain accounts.
 
@@ -65,7 +67,7 @@ Returns `"unknown"` - placeholder for unsupported platforms.
 
 - Individual detection methods log failures at Debug level and continue to next method
 - Only final failure (all methods failed) is noteworthy
-- Graceful degradation ensures the system continues operating with `"unknown"` user
+- Graceful degradation ensures the system continues operating: macOS and Linux report an `"unknown"` user, and Windows omits `username`
 
 ### Performance Considerations
 
@@ -107,7 +109,7 @@ System metadata (OS, chassis, username, domain) is sent to the Control D API via
 | Runtime self-uninstall check | ✅ Lightweight | ❌ No |
 | Runtime deactivation pin refresh | ✅ Lightweight | ❌ No |
 
-Provisioning runs the full `DiscoverMainUser` chain. Each managed daemon start runs only the active-session part of that chain (`SystemMetadataStartup`): the console user on macOS, the active console or remote session on Windows, or an active `loginctl` user on Linux. The daemon usually starts at boot, before anyone logs in. When no session user is found, the start omits `username`, and the API keeps the stored value instead of replacing it with an account-list guess or `"unknown"`. Full daemon-start metadata also includes the supported hostname hints. Periodic, forced, self-uninstall, deactivation-PIN, and restart validation requests use `SystemMetadataRuntime()` and omit username discovery and hostname hints.
+Provisioning runs the full `DiscoverMainUser` chain. Each managed daemon start runs only the active-session part of that chain (`SystemMetadataStartup`): the console user on macOS, the active console session on Windows, or an active `loginctl` user on Linux. The daemon usually starts at boot, before anyone logs in. When no session user is found, the start omits `username`, and the API keeps the stored value instead of replacing it with an account-list guess or `"unknown"`. Full daemon-start metadata also includes the supported hostname hints. Periodic, forced, self-uninstall, deactivation-PIN, and restart validation requests use `SystemMetadataRuntime()` and omit username discovery and hostname hints.
 
 A `--cd-org` install therefore sends two full snapshots: the token exchange (`cdUIDFromProvToken`), then the first check-in of the daemon that `start` launches with `--cd=<uid>`. Full discovery runs for the first and session discovery for the second. The API merges metadata objects, so the second snapshot does not erase fields from the first.
 
@@ -148,7 +150,7 @@ The previous `currentLoginUser()` function has been replaced by `DiscoverMainUse
 - **Removed dependencies**: No longer uses `logname(1)`, environment variables as primary detection
 - **Added platform specificity**: Separate files for each OS with optimized detection logic  
 - **Improved RMM compatibility**: Designed specifically for service/daemon contexts
-- **Maintained compatibility**: Returns same format (string username or "unknown")
+- **Maintained compatibility**: Returns same format (string username or "unknown"); on Windows a user that cannot be identified is `""` and the key is omitted (wire contract version 3)
 
 ## Future Extensions
 

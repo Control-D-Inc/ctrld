@@ -32,7 +32,7 @@ const (
 // account signed in once, not who uses the computer now. The returned name has
 // no domain part; the domain is reported separately.
 func DiscoverMainUser(ctx context.Context) string {
-	if user := discoverSessionUser(ctx); user != "" {
+	if user := sessionUser(ctx, true); user != "" {
 		return user
 	}
 
@@ -46,10 +46,19 @@ func DiscoverMainUser(ctx context.Context) string {
 	return ""
 }
 
-// discoverSessionUser returns the user of the active console session, or else
-// of an active remote session, or "" when nobody is signed in. It never falls
-// back to a guess from the account list.
+// discoverSessionUser returns the user of the active console session, or ""
+// when nobody is signed in at the console. Each daemon start sends it, and a
+// value it sends replaces the stored one, so remote sessions are not used
+// here: a helpdesk technician's RDP session, or one of several users on a
+// shared server, would replace the computer's user.
 func discoverSessionUser(ctx context.Context) string {
+	return sessionUser(ctx, false)
+}
+
+// sessionUser returns the user of the active console session, or with
+// allowRemote of the active remote session with the lowest ID, or "". It
+// never falls back to a guess from the account list.
+func sessionUser(ctx context.Context, allowRemote bool) string {
 	logger := ProxyLogger.Load()
 
 	logger.Debug().Msg("attempting to discover user via active login sessions")
@@ -58,7 +67,7 @@ func discoverSessionUser(ctx context.Context) string {
 		logger.Debug().Err(err).Msg("failed to list login sessions")
 		return ""
 	}
-	user, method := pickSessionUser(sessions, windows.WTSGetActiveConsoleSessionId())
+	user, method := pickSessionUser(sessions, windows.WTSGetActiveConsoleSessionId(), allowRemote)
 	if user == "" {
 		logger.Debug().Msg("no active login session found")
 		return ""
@@ -111,8 +120,8 @@ func sessionUserName(sessionID uint32) string {
 }
 
 // processAccount returns the account name of this process's token, without
-// the domain, and whether the account is a person rather than SYSTEM or a
-// service account.
+// the domain, and whether the account is a person rather than SYSTEM, a
+// service or a managed service account (see isPersonAccount).
 func processAccount() (name string, isPerson bool) {
 	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
@@ -123,7 +132,7 @@ func processAccount() (name string, isPerson bool) {
 		return "", false
 	}
 	account, _, _, err := sid.LookupAccount("")
-	if err != nil {
+	if err != nil || !isPersonAccount(sid.String(), account) {
 		return "", false
 	}
 	return account, true
