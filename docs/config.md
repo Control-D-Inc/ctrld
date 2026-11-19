@@ -213,6 +213,39 @@ When `cache_ttl_override` is set to a positive value (in seconds), TTLs are over
 - Required: no
 - Default: 0
 
+### cache_negative_ttl
+When `cache_negative_ttl` is set to a positive value (in seconds), negative answers are cached for this long, in place
+of `cache_ttl_override` and of the TTL in the answer. A negative answer is an `NXDOMAIN`, or a `NOERROR` with no record
+of the asked type (`NODATA`), including one with only a CNAME chain. `SERVFAIL` answers also take this value, unless `cache_servfail_ttl` is set.
+
+Use it with `cache_ttl_override` to keep positive answers for a long time while a name that did not resolve is asked
+again soon. For example, a record created a moment after the first lookup, or an `NXDOMAIN` from a local resolver
+during a domain controller failover.
+
+When it is not set, a negative answer is cached the same as any other answer: for `cache_ttl_override` if that is set,
+else for the TTL in the answer.
+
+- Type: int
+- Required: no
+- Default: 0
+
+### cache_servfail_ttl
+When `cache_servfail_ttl` is set to a positive value (in seconds), `SERVFAIL` answers are cached for this long, in place
+of `cache_negative_ttl` and `cache_ttl_override`. RFC 2308 section 7.1 does not allow a `SERVFAIL` to be cached for
+more than 5 minutes. ctrld does not cap the value.
+
+When neither `cache_servfail_ttl` nor `cache_negative_ttl` is set, a `SERVFAIL` is cached for `cache_ttl_override`
+if that is set. Without it, a `SERVFAIL` carries no TTL and is not served from the cache.
+
+- Type: int
+- Required: no
+- Default: 0
+
+`cache_serve_stale` is not changed by these values: when every upstream fails, an expired negative answer is served
+the same as an expired positive answer.
+
+These options replace `cache_ttl_override` for matching answers. They do not clamp the remaining TTL.
+
 ### cache_serve_stale
 When `cache_serve_stale = true`, in cases of upstream failures (upstreams not reachable), `ctrld` will keep serving
 stale cached records (regardless of their TTLs) until upstream comes online.

@@ -152,7 +152,7 @@ func (p *prog) addCachedResponse(key dnscache.Key, answer *dns.Msg) {
 	p.mu.Lock()
 	cache, cachedTTL := p.cache, 0
 	if p.cfg != nil {
-		cachedTTL = p.cfg.Service.CacheTTLOverride
+		cachedTTL = cacheLifetime(&p.cfg.Service, answer)
 	}
 	p.mu.Unlock()
 	if cache == nil {
@@ -163,6 +163,51 @@ func (p *prog) addCachedResponse(key dnscache.Key, answer *dns.Msg) {
 	}
 	setCachedAnswerTTL(answer, now, expired)
 	cache.Add(key, dnscache.NewValue(answer, expired))
+}
+
+// cacheLifetime returns the configured cache lifetime of answer in seconds, or
+// 0 when the TTL of the answer applies. A negative answer (NXDOMAIN, or NOERROR
+// with no record of the asked type) takes cache_negative_ttl, and SERVFAIL takes
+// cache_servfail_ttl, then cache_negative_ttl. An answer whose option is not
+// set, and every positive answer, takes cache_ttl_override.
+func cacheLifetime(svc *ctrld.ServiceConfig, answer *dns.Msg) int {
+	if svc == nil || answer == nil {
+		return 0
+	}
+	switch {
+	case answer.Rcode == dns.RcodeServerFailure:
+		if svc.CacheServfailTTL > 0 {
+			return svc.CacheServfailTTL
+		}
+		if svc.CacheNegativeTTL > 0 {
+			return svc.CacheNegativeTTL
+		}
+	case answer.Rcode == dns.RcodeNameError,
+		answer.Rcode == dns.RcodeSuccess && isNoData(answer):
+		if svc.CacheNegativeTTL > 0 {
+			return svc.CacheNegativeTTL
+		}
+	}
+	return svc.CacheTTLOverride
+}
+
+// isNoData reports whether a NOERROR answer has no record of the asked type
+// (RFC 2308 section 2.2): an empty answer section, or only a CNAME chain to a
+// name without that type. A CNAME or ANY question is answered by any record.
+func isNoData(answer *dns.Msg) bool {
+	if len(answer.Question) == 0 {
+		return len(answer.Answer) == 0
+	}
+	qtype := answer.Question[0].Qtype
+	if qtype == dns.TypeCNAME || qtype == dns.TypeANY {
+		return len(answer.Answer) == 0
+	}
+	for _, rr := range answer.Answer {
+		if rr.Header().Rrtype == qtype {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *prog) cachedResponse(req *dns.Msg, upstream string, dns64Prefix netip.Prefix, dns64Active bool, now time.Time) (answer, stale *dns.Msg, hit, dns64Hit, dns64Bypass bool) {
