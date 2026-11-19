@@ -211,7 +211,7 @@ func SelfInterfaces() []*net.Interface {
 // LeaseFilesDir is the directory which contains lease files.
 func LeaseFilesDir() string {
 	if Name() == edgeos.Name {
-		edgeos.LeaseFileDir()
+		return edgeos.LeaseFileDir()
 	}
 	return ""
 }
