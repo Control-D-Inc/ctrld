@@ -118,20 +118,60 @@ type upstreamForResult struct {
 	zpaDNSEcho bool
 }
 
+// responseCache returns the response cache, or nil when caching is off, with
+// the serve-stale setting. A reload replaces the cache and p.cfg while the
+// listeners keep serving, so the read takes p.mu.
+func (p *prog) responseCache() (cache dnscache.Cacher, serveStale bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cfg != nil {
+		serveStale = p.cfg.Service.CacheServeStale
+	}
+	return p.cache, serveStale
+}
+
+// purgeCacheFor purges the response cache when domain is one of the cache
+// flush domains, and reports whether it did. A reload replaces the cache and
+// the flush domains, so the read takes p.mu.
+func (p *prog) purgeCacheFor(domain string) bool {
+	p.mu.Lock()
+	_, flush := p.cacheFlushDomainsMap[domain]
+	cache := p.cache
+	p.mu.Unlock()
+	if !flush || cache == nil {
+		return false
+	}
+	cache.Purge()
+	return true
+}
+
 func (p *prog) addCachedResponse(key dnscache.Key, answer *dns.Msg) {
 	ttl := ttlFromMsg(answer)
 	now := time.Now()
 	expired := now.Add(time.Duration(ttl) * time.Second)
-	if cachedTTL := p.cfg.Service.CacheTTLOverride; cachedTTL > 0 {
+	p.mu.Lock()
+	cache, cachedTTL := p.cache, 0
+	if p.cfg != nil {
+		cachedTTL = p.cfg.Service.CacheTTLOverride
+	}
+	p.mu.Unlock()
+	if cache == nil {
+		return
+	}
+	if cachedTTL > 0 {
 		expired = now.Add(time.Duration(cachedTTL) * time.Second)
 	}
 	setCachedAnswerTTL(answer, now, expired)
-	p.cache.Add(key, dnscache.NewValue(answer, expired))
+	cache.Add(key, dnscache.NewValue(answer, expired))
 }
 
 func (p *prog) cachedResponse(req *dns.Msg, upstream string, dns64Prefix netip.Prefix, dns64Active bool, now time.Time) (answer, stale *dns.Msg, hit, dns64Hit, dns64Bypass bool) {
+	cache, _ := p.responseCache()
+	if cache == nil {
+		return nil, nil, false, false, false
+	}
 	if dns64Active && dns64RequestAllowed(req) {
-		if cachedValue := p.cache.Get(dns64CacheKey(req, upstream, dns64Prefix)); cachedValue != nil {
+		if cachedValue := cache.Get(dns64CacheKey(req, upstream, dns64Prefix)); cachedValue != nil {
 			answer = cachedValue.Msg.Copy()
 			ctrld.SetCacheReply(answer, req, answer.Rcode)
 			if cachedValue.Expire.After(now) {
@@ -142,7 +182,7 @@ func (p *prog) cachedResponse(req *dns.Msg, upstream string, dns64Prefix netip.P
 		}
 	}
 
-	cachedValue := p.cache.Get(dnscache.NewKey(req, upstream))
+	cachedValue := cache.Get(dnscache.NewKey(req, upstream))
 	if cachedValue == nil {
 		return nil, stale, false, false, false
 	}
@@ -257,8 +297,7 @@ func (p *prog) serveDNS(listenerNum string) error {
 			return
 		}
 
-		if _, ok := p.cacheFlushDomainsMap[domain]; ok && p.cache != nil {
-			p.cache.Purge()
+		if p.purgeCacheFor(domain) {
 			ctrld.Log(ctx, mainLog.Load().Debug(), "received query %q, local cache is purged", domain)
 		}
 		remoteIP, _, _ := net.SplitHostPort(w.RemoteAddr().String())
@@ -488,11 +527,14 @@ func (p *prog) upstreamFor(ctx context.Context, defaultUpstreamNum string, lc *c
 		sourceIP = addr.IP
 	}
 
+	p.mu.Lock()
+	networks := p.cfg.Network
+	p.mu.Unlock()
 networkRules:
 	for _, rule := range lc.Policy.Networks {
 		for source, targets := range rule {
 			networkNum := strings.TrimPrefix(source, "network.")
-			nc := p.cfg.Network[networkNum]
+			nc := networks[networkNum]
 			if nc == nil {
 				continue
 			}
@@ -658,7 +700,8 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 
 	var staleAnswer *dns.Msg
 	upstreams := req.ufr.upstreams
-	serveStaleCache := p.cache != nil && p.cfg.Service.CacheServeStale
+	cache, serveStale := p.responseCache()
+	serveStaleCache := cache != nil && serveStale
 	upstreamConfigs := p.upstreamConfigsFromUpstreamNumbers(upstreams)
 
 	// Inverse queries must not be cached:
@@ -671,7 +714,7 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 	// reconnect: an answer cached while ZPA was disconnected would otherwise
 	// outlive InitializeOsResolver() and keep Private Access disabled until the
 	// entry's TTL (or Service.CacheTTLOverride) expired.
-	cacheable := p.cache != nil && req.msg.Question[0].Qtype != dns.TypePTR && !req.ufr.zpaDNSEcho
+	cacheable := cache != nil && req.msg.Question[0].Qtype != dns.TypePTR && !req.ufr.zpaDNSEcho
 	if req.ufr.zpaDNSEcho {
 		serveStaleCache = false
 	}
@@ -683,10 +726,10 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 		// However, on Active Directory Domain Controller, where it has local DNS server
 		// running and listening on local addresses, these local addresses must be used
 		// as nameservers, so queries for ADDC could be resolved as expected.
-		if p.isAdDomainQuery(req.msg) && p.hasLocalDNS {
+		if adDomain, hasLocalDNS := p.activeDirectory(); hasLocalDNS && isAdDomain(adDomain, req.msg) {
 			ctrld.Log(ctx, mainLog.Load().Debug(),
 				"AD domain query detected for %s in domain %s, using local DNS server",
-				req.msg.Question[0].Name, p.adDomain)
+				req.msg.Question[0].Name, adDomain)
 			upstreamConfigs = []*ctrld.UpstreamConfig{localUpstreamConfig}
 			upstreams = []string{upstreamOSLocal}
 		}
@@ -820,7 +863,7 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 							ttl = time.Duration(answer.Answer[0].Header().Ttl) * time.Second
 						}
 						for _, upstream := range upstreams {
-							p.cache.Add(dnscache.NewKey(req.msg, upstream), dnscache.NewValue(answer, time.Now().Add(ttl)))
+							cache.Add(dnscache.NewKey(req.msg, upstream), dnscache.NewValue(answer, time.Now().Add(ttl)))
 						}
 					}
 					return &proxyResponse{answer: answer}
@@ -936,7 +979,7 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 		// reset is not used here, because it also stops the failure count for
 		// one second, and the failures already in flight must still count.
 		if answer != nil {
-			p.um.noteSuccess(upstream)
+			p.upstreamMonitorNow().noteSuccess(upstream)
 			return answer
 		}
 
@@ -955,7 +998,7 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 
 		// increase failure count when there is no answer
 		// rehardless of what kind of error we get
-		p.um.increaseFailureCount(upstream)
+		p.upstreamMonitorNow().increaseFailureCount(upstream)
 
 		if err != nil {
 			// For timeout error (i.e: context deadline exceed), force re-bootstrapping.
@@ -998,9 +1041,9 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 			// would otherwise pay its timeout before the network fallback runs.
 			// Nothing else marks a generated resolver up again, so skipping it
 			// starts a background re-check that does.
-			if internalFallback && p.um.isDown(upstreams[n]) {
+			if internalFallback && p.upstreamMonitorNow().isDown(upstreams[n]) {
 				ctrld.Log(ctx, mainLog.Load().Debug(), "internal domain resolver %s is down, skipping it", upstreams[n])
-				p.internalDomainProbes.probe(p.um, upstreams[n], upstreamConfig, req.msg)
+				p.internalDomainProbes.probe(p.upstreamMonitorNow(), upstreams[n], upstreamConfig, req.msg)
 				continue
 			}
 			answer := resolve(upstreams[n], upstreamConfig, req.msg)
@@ -1070,7 +1113,7 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 			answer, synthesizedPrefix = p.maybeDNS64(ctx, req.msg, answer, func(aReq *dns.Msg) *dns.Msg {
 				key := dnscache.NewKey(aReq, upstreams[n])
 				if cacheable {
-					if cachedValue := p.cache.Get(key); cachedValue != nil {
+					if cachedValue := cache.Get(key); cachedValue != nil {
 						now := time.Now()
 						if cachedValue.Expire.After(now) {
 							cached := cachedValue.Msg.Copy()
@@ -1155,7 +1198,7 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 	if p.internalDomainExplicitUpstreams(upstreams) {
 		ctrld.Log(ctx, mainLog.Load().Debug(), "internal domain resolvers unreachable; not using the OS resolver catch all")
 	} else if p.leakOnUpstreamFailure() {
-		if p.um.countHealthy(upstreams) == 0 {
+		if p.upstreamMonitorNow().countHealthy(upstreams) == 0 {
 			p.recoveryCancelMu.Lock()
 			if p.recoveryCancel == nil {
 				var reason RecoveryReason
@@ -1226,30 +1269,62 @@ func (p *prog) countFailedClientQuery(upstreams []string) {
 }
 
 func (p *prog) upstreamsAndUpstreamConfigForPtr(upstreams []string, upstreamConfigs []*ctrld.UpstreamConfig) ([]string, []*ctrld.UpstreamConfig) {
-	if len(p.localUpstreams) > 0 {
-		tmp := make([]string, 0, len(p.localUpstreams)+len(upstreams))
-		tmp = append(tmp, p.localUpstreams...)
+	p.mu.Lock()
+	localUpstreams := p.localUpstreams
+	p.mu.Unlock()
+	if len(localUpstreams) > 0 {
+		tmp := make([]string, 0, len(localUpstreams)+len(upstreams))
+		tmp = append(tmp, localUpstreams...)
 		tmp = append(tmp, upstreams...)
 		return tmp, p.upstreamConfigsFromUpstreamNumbers(tmp)
 	}
 	return append([]string{upstreamOS}, upstreams...), append([]*ctrld.UpstreamConfig{privateUpstreamConfig}, upstreamConfigs...)
 }
 
+// upstreamConfigs returns the upstreams of the running config. A reload
+// replaces p.cfg while the listeners keep serving, so the read takes p.mu. The
+// map is not changed once it is published.
+func (p *prog) upstreamConfigs() map[string]*ctrld.UpstreamConfig {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cfg == nil {
+		return nil
+	}
+	return p.cfg.Upstream
+}
+
 func (p *prog) upstreamConfigsFromUpstreamNumbers(upstreams []string) []*ctrld.UpstreamConfig {
+	configs := p.upstreamConfigs()
 	upstreamConfigs := make([]*ctrld.UpstreamConfig, 0, len(upstreams))
 	for _, upstream := range upstreams {
 		upstreamNum := strings.TrimPrefix(upstream, upstreamPrefix)
-		upstreamConfigs = append(upstreamConfigs, p.cfg.Upstream[upstreamNum])
+		upstreamConfigs = append(upstreamConfigs, configs[upstreamNum])
 	}
 	return upstreamConfigs
 }
 
 func (p *prog) isAdDomainQuery(msg *dns.Msg) bool {
-	if p.adDomain == "" {
+	adDomain, _ := p.activeDirectory()
+	return isAdDomain(adDomain, msg)
+}
+
+// isAdDomain reports whether the question of msg is in the Active Directory
+// domain adDomain.
+func isAdDomain(adDomain string, msg *dns.Msg) bool {
+	if adDomain == "" {
 		return false
 	}
 	cDomainName := canonicalName(msg.Question[0].Name)
-	return dns.IsSubDomain(p.adDomain, cDomainName)
+	return dns.IsSubDomain(adDomain, cDomainName)
+}
+
+// activeDirectory returns the Active Directory domain and whether a local DNS
+// server runs. A reload sets them while the listeners keep serving, so the
+// read takes p.mu.
+func (p *prog) activeDirectory() (domain string, hasLocalDNS bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.adDomain, p.hasLocalDNS
 }
 
 // canonicalName returns canonical name from FQDN with "." trimmed.
@@ -2652,7 +2727,7 @@ func (p *prog) handleRecoveryForTransition(reason RecoveryReason, transitionID u
 	if reason == RecoveryReasonOSFailure {
 		if _, osOnly := upstreams[upstreamOS]; !osOnly {
 			for _, name := range upstreamNames {
-				if !p.um.isDown(name) {
+				if !p.upstreamMonitorNow().isDown(name) {
 					p.networkSourceMu.Unlock()
 					p.refreshOSResolverAfterRecoverySkip(name)
 					return
@@ -2695,7 +2770,7 @@ func (p *prog) handleRecoveryForTransition(reason RecoveryReason, transitionID u
 	// closes old connections and creates fresh transports so probes succeed on
 	// first attempt.
 	if reason == RecoveryReasonNetworkChange {
-		for _, uc := range p.cfg.Upstream {
+		for _, uc := range p.upstreamConfigs() {
 			if uc != nil {
 				uc.ForceReBootstrap()
 			}
@@ -2803,12 +2878,12 @@ func (p *prog) handleRecoveryForTransition(reason RecoveryReason, transitionID u
 		recoveredLine = "Upstream %q recovered"
 	}
 	journal(mainLog.Load().Info()).Str("upstream", journalName).
-		Int64("down_for_ms", p.um.downFor(recovered).Milliseconds()).
+		Int64("down_for_ms", p.upstreamMonitorNow().downFor(recovered).Milliseconds()).
 		Msgf(recoveredLine, journalName)
 
 	// Reset the upstream failure count and down state while this generation
 	// still owns recovery completion.
-	p.um.reset(recovered)
+	p.upstreamMonitorNow().reset(recovered)
 
 	if interceptRecovery {
 		// Refresh VPN DNS routes in case VPN state changed during recovery.
@@ -3045,10 +3120,11 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 // excluding generated Internal Domain resolvers. OS-only configurations retain
 // the OS recovery path. Other recovery reasons retain their configured pool.
 func (p *prog) buildRecoveryUpstreams(reason RecoveryReason) map[string]*ctrld.UpstreamConfig {
+	configs := p.upstreamConfigs()
 	upstreams := make(map[string]*ctrld.UpstreamConfig)
 	switch reason {
 	case RecoveryReasonOSFailure:
-		for k, uc := range p.cfg.Upstream {
+		for k, uc := range configs {
 			name := upstreamPrefix + k
 			if uc != nil && uc.Type != ctrld.ResolverTypeOS && !isGeneratedInternalDomainUpstream(uc) {
 				upstreams[name] = uc
@@ -3059,7 +3135,7 @@ func (p *prog) buildRecoveryUpstreams(reason RecoveryReason) map[string]*ctrld.U
 		}
 	case RecoveryReasonNetworkChange, RecoveryReasonRegularFailure:
 		// Use all configured upstreams except any OS type.
-		for k, uc := range p.cfg.Upstream {
+		for k, uc := range configs {
 			if uc != nil && uc.Type != ctrld.ResolverTypeOS {
 				upstreams[upstreamPrefix+k] = uc
 			}

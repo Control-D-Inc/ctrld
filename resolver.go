@@ -1009,9 +1009,12 @@ func initDefaultOsResolver() []string {
 		ProxyLogger.Load().Debug().Msgf("Initialize new OS resolver with default nameservers")
 		storeOsResolver(newResolverWithNameserver(defaultNameservers()))
 	}
-	nss := *or.lanServers.Load()
-	nss = append(nss, *or.publicServers.Load()...)
-	return nss
+	// A new slice: NewPrivateResolver filters the result in place, and the
+	// published lists are read with no lock.
+	lan, public := *or.lanServers.Load(), *or.publicServers.Load()
+	nss := make([]string, 0, len(lan)+len(public))
+	nss = append(nss, lan...)
+	return append(nss, public...)
 }
 
 // lookupIP looks up domain with given timeout and bootstrapDNS.

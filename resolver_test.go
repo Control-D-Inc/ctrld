@@ -1406,3 +1406,29 @@ func Test_osResolver_LanOnlyQueryDoesNotShareOrdinaryHotCache(t *testing.T) {
 		t.Fatal("a LAN-only query was served the ordinary query's public answer from the hot cache")
 	}
 }
+
+// NewPrivateResolver filters the nameservers of the OS resolver in place. The
+// list it filters must be its own: the published lists of the OS resolver are
+// read with no lock, by the log header among others, and must not change.
+func TestNewPrivateResolverLeavesTheOSResolverListsAlone(t *testing.T) {
+	keepOsResolver(t)
+	lan := make([]string, 0, 4)
+	lan = append(lan, "127.0.0.1:53", "10.0.0.53:53")
+	public := []string{"192.0.2.1:53"}
+	r := newResolverWithNameserver(nil)
+	r.lanServers.Store(&lan)
+	r.publicServers.Store(&public)
+	resolverMutex.Lock()
+	storeOsResolver(r)
+	resolverMutex.Unlock()
+
+	_ = NewPrivateResolver()
+	_ = initDefaultOsResolver()
+
+	if got, want := *r.lanServers.Load(), []string{"127.0.0.1:53", "10.0.0.53:53"}; !slices.Equal(got, want) {
+		t.Fatalf("LAN nameservers = %v, want %v", got, want)
+	}
+	if got, want := lan[:cap(lan)][2:], []string{"", ""}; !slices.Equal(got, want) {
+		t.Fatalf("spare capacity of the LAN list was written: %v", got)
+	}
+}

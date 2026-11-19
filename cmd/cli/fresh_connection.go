@@ -80,8 +80,8 @@ func (p *prog) renewUpstreamConnections() {
 }
 
 func (p *prog) renewUpstreamConnectionsLocked() {
-	if p.cfg != nil {
-		for _, uc := range p.cfg.Upstream {
+	if upstreams := p.upstreamConfigs(); upstreams != nil {
+		for _, uc := range upstreams {
 			uc.ReBootstrap()
 		}
 	}

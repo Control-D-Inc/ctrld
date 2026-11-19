@@ -663,6 +663,7 @@ func (p *prog) runWait() {
 		for _, lc := range newCfg.Listener {
 			lc.Init()
 		}
+		initNetworkIPNets(newCfg)
 		p.mu.Lock()
 		oldUpstreams := p.cfg.Upstream
 		*p.cfg = *newCfg
@@ -1120,7 +1121,10 @@ func (p *prog) setupUpstream(cfg *ctrld.Config) {
 		managedUpstreams++
 	}
 	p.canSelfUninstall.Store(managedUpstreams == 1 && isControlDUpstream)
+	// The DNS handler reads localUpstreams while a reload runs.
+	p.mu.Lock()
 	p.localUpstreams = localUpstreams
+	p.mu.Unlock()
 	p.ptrNameservers = ptrNameservers
 }
 
@@ -1196,43 +1200,62 @@ func (p *prog) run(reload bool, reloadCh chan struct{}) {
 		p.startLogSendServer()
 	}
 	p.onStartedDone = make(chan struct{})
+	// The DNS handler of the running listeners reads these fields for each
+	// query while a reload runs, so the reload publishes them under the lock
+	// that the handler reads them under.
+	p.loopMu.Lock()
 	p.loop = make(map[string]bool)
-	p.lanLoopGuard = newLoopGuard()
-	p.ptrLoopGuard = newLoopGuard()
-	p.cacheFlushDomainsMap = nil
+	p.loopMu.Unlock()
+	// A loop guard only records the queries in flight, and a reload keeps
+	// them in flight. Keep the guards of the first run, so the handler never
+	// reads a guard that a reload replaces.
+	if p.lanLoopGuard == nil {
+		p.lanLoopGuard = newLoopGuard()
+	}
+	if p.ptrLoopGuard == nil {
+		p.ptrLoopGuard = newLoopGuard()
+	}
 	p.metricsQueryStats.Store(p.cfg.Service.MetricsQueryStats)
+	var cacher dnscache.Cacher
+	var flushDomains map[string]struct{}
 	if p.cfg.Service.CacheEnable {
-		cacher, err := dnscache.NewLRUCache(p.cfg.Service.CacheSize)
+		lru, err := dnscache.NewLRUCache(p.cfg.Service.CacheSize)
 		if err != nil {
 			mainLog.Load().Error().Err(err).Msg("failed to create cacher, caching is disabled")
 		} else {
-			p.cache = cacher
-			p.cacheFlushDomainsMap = make(map[string]struct{}, 256)
+			cacher = lru
+			// Fill the map before it is published: the handler reads it with
+			// no copy.
+			flushDomains = make(map[string]struct{}, len(p.cfg.Service.CacheFlushDomains))
 			for _, domain := range p.cfg.Service.CacheFlushDomains {
-				p.cacheFlushDomainsMap[canonicalName(domain)] = struct{}{}
+				flushDomains[canonicalName(domain)] = struct{}{}
 			}
 		}
 	}
+	// A reload that turns caching off, or a cache that could not be created,
+	// publishes no cache, so the cache of the previous run stops serving.
+	p.mu.Lock()
+	p.cache = cacher
+	p.cacheFlushDomainsMap = flushDomains
+	p.mu.Unlock()
 	if domain, err := getActiveDirectoryDomain(); err == nil && domain != "" {
 		mainLog.Load().Debug().Msgf("active directory domain: %s", domain)
-		p.adDomain = domain
-		if hasLocalDnsServerRunning() {
+		hasLocalDNS := hasLocalDnsServerRunning()
+		if hasLocalDNS {
 			mainLog.Load().Debug().Msg("local DNS server detected (Domain Controller)")
-			p.hasLocalDNS = true
 		}
+		// The DNS handler reads these while a reload runs.
+		p.mu.Lock()
+		p.adDomain = domain
+		p.hasLocalDNS = p.hasLocalDNS || hasLocalDNS
+		p.mu.Unlock()
 	}
 
 	var wg sync.WaitGroup
 
-	for _, nc := range p.cfg.Network {
-		for _, cidr := range nc.Cidrs {
-			_, ipNet, err := net.ParseCIDR(cidr)
-			if err != nil {
-				mainLog.Load().Error().Err(err).Str("network", nc.Name).Str("cidr", cidr).Msg("invalid cidr")
-				continue
-			}
-			nc.IPNets = append(nc.IPNets, ipNet)
-		}
+	// A reload parses the networks of the new config before it publishes it.
+	if !reload {
+		initNetworkIPNets(p.cfg)
 	}
 
 	p.replaceUpstreamMonitor()
@@ -1367,6 +1390,21 @@ const dnsConfigChangedMessage = "DNS configuration changed"
 // runSCUtilDNSFn reads the resolver table of the host. A test replaces it,
 // because the configuration daemon of the host is not a fixture.
 var runSCUtilDNSFn = runSCUtilDNS
+
+// initNetworkIPNets parses the CIDRs of each network of cfg. The DNS handler
+// reads them with no lock, so a reload parses them before it publishes cfg.
+func initNetworkIPNets(cfg *ctrld.Config) {
+	for _, nc := range cfg.Network {
+		for _, cidr := range nc.Cidrs {
+			_, ipNet, err := net.ParseCIDR(cidr)
+			if err != nil {
+				mainLog.Load().Error().Err(err).Str("network", nc.Name).Str("cidr", cidr).Msg("invalid cidr")
+				continue
+			}
+			nc.IPNets = append(nc.IPNets, ipNet)
+		}
+	}
+}
 
 // replaceUpstreamMonitor puts a new upstream monitor in place of the one of
 // the run before. The new monitor starts with every upstream up, so the old one
@@ -3020,7 +3058,11 @@ func selfUpgradeCheck(vt string, cv *semver.Version, logger *zerolog.Logger) boo
 // leakOnUpstreamFailure reports whether ctrld should initiate a recovery flow
 // when upstream failures occur.
 func (p *prog) leakOnUpstreamFailure() bool {
-	if ptr := p.cfg.Service.LeakOnUpstreamFailure; ptr != nil {
+	// The query path calls this while a reload can replace p.cfg.
+	p.mu.Lock()
+	ptr := p.cfg.Service.LeakOnUpstreamFailure
+	p.mu.Unlock()
+	if ptr != nil {
 		return *ptr
 	}
 	// Default is false on routers, since this leaking is only useful for devices that move between networks.

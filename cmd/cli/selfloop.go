@@ -119,10 +119,7 @@ func (p *prog) markUpstreamLoop(uid string) string {
 		p.loop[uid] = true
 	}
 	p.loopMu.Unlock()
-	if p.cfg == nil {
-		return ""
-	}
-	for n, uc := range p.cfg.Upstream {
+	for n, uc := range p.upstreamConfigs() {
 		if uc != nil && uc.UID() == uid {
 			return upstreamPrefix + n
 		}

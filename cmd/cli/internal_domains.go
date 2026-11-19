@@ -412,10 +412,7 @@ func isGeneratedInternalDomainUpstream(uc *ctrld.UpstreamConfig) bool {
 // internalDomainUpstream returns the generated Internal Domain upstream an
 // "upstream.<key>" reference names, or nil if it names any other upstream.
 func (p *prog) internalDomainUpstream(upstream string) *ctrld.UpstreamConfig {
-	if p.cfg == nil {
-		return nil
-	}
-	uc := p.cfg.Upstream[strings.TrimPrefix(upstream, upstreamPrefix)]
+	uc := p.upstreamConfigs()[strings.TrimPrefix(upstream, upstreamPrefix)]
 	if !isGeneratedInternalDomainUpstream(uc) {
 		return nil
 	}
@@ -750,19 +747,20 @@ func (p *prog) resolveInternalDomainOnNetwork(ctx context.Context, msg *dns.Msg)
 // Explicit-only resolvers are never skipped, so they are left alone, as is
 // every other upstream.
 func (p *prog) resetDownInternalDomainFallbackUpstreams() int {
-	if p.um == nil || p.cfg == nil {
+	um, upstreams := p.upstreamMonitorNow(), p.upstreamConfigs()
+	if um == nil {
 		return 0
 	}
 	reset := 0
-	for key, uc := range p.cfg.Upstream {
+	for key, uc := range upstreams {
 		if uc == nil || uc.InternalDomain != internalDomainUpstreamFallback {
 			continue
 		}
 		upstream := upstreamPrefix + key
-		if !p.um.isDown(upstream) {
+		if !um.isDown(upstream) {
 			continue
 		}
-		p.um.reset(upstream)
+		um.reset(upstream)
 		reset++
 	}
 	if reset > 0 {

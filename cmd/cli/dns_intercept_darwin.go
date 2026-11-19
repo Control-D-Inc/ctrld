@@ -1197,11 +1197,8 @@ func (p *prog) verifyPFState() bool {
 // connections), so new queries use fresh connections without waiting for the
 // lazy re-bootstrap flag. This reduces the blackout from ~5s to ~100ms.
 func (p *prog) resetUpstreamTransports() {
-	if p.cfg == nil {
-		return
-	}
 	count := 0
-	for _, uc := range p.cfg.Upstream {
+	for _, uc := range p.upstreamConfigs() {
 		if uc == nil {
 			continue
 		}
