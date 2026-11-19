@@ -188,6 +188,9 @@ Number of rotated debug log files that ctrld keeps. If the value is 0, ctrld kee
 
 ### cache_enable
 When `cache_enable = true`, all resolved DNS query responses will be cached for duration of the upstream record TTLs.
+A response is cached for the smallest TTL among its records (for example, the address record TTL rather than a longer CNAME TTL).
+For a negative response, the SOA `MINIMUM` field also limits this lifetime (RFC 2308). Records served from the cache never have a TTL
+longer than the upstream gave them.
 
 - Type: boolean
 - Required: no

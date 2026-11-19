@@ -859,8 +859,8 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 					ctrld.Log(ctx, mainLog.Load().Debug(), "VPN DNS query successful")
 					if cacheable {
 						ttl := 60 * time.Second
-						if len(answer.Answer) > 0 {
-							ttl = time.Duration(answer.Answer[0].Header().Ttl) * time.Second
+						if v, ok := minTTLFromMsg(answer); ok {
+							ttl = time.Duration(v) * time.Second
 						}
 						for _, upstream := range upstreams {
 							cache.Add(dnscache.NewKey(req.msg, upstream), dnscache.NewValue(answer, time.Now().Add(ttl)))
@@ -1431,14 +1431,43 @@ func setCachedAnswerTTL(answer *dns.Msg, now, expiredTime time.Time) {
 	}
 }
 
+// ttlFromMsg returns the cache lifetime of msg in seconds: the smallest TTL of
+// the records that setCachedAnswerTTL rewrites, so that no record is served
+// with a TTL longer than the upstream gave it. In a CNAME chain the alias TTL
+// is often much longer than the TTL of the address records. For a negative
+// answer the SOA MINIMUM field also bounds the lifetime (RFC 2308 section 5).
+// It returns 0 if msg has no such record.
 func ttlFromMsg(msg *dns.Msg) uint32 {
+	ttl, _ := minTTLFromMsg(msg)
+	return ttl
+}
+
+// minTTLFromMsg is ttlFromMsg, and also reports whether msg has a record that
+// gives a TTL.
+func minTTLFromMsg(msg *dns.Msg) (uint32, bool) {
+	var ttl uint32
+	found := false
+	use := func(v uint32) {
+		if !found || v < ttl {
+			ttl = v
+		}
+		found = true
+	}
 	for _, rr := range msg.Answer {
-		return rr.Header().Ttl
+		use(rr.Header().Ttl)
 	}
 	for _, rr := range msg.Ns {
-		return rr.Header().Ttl
+		use(rr.Header().Ttl)
+		if soa, ok := rr.(*dns.SOA); ok && len(msg.Answer) == 0 {
+			use(soa.Minttl)
+		}
 	}
-	return 0
+	for _, rr := range msg.Extra {
+		if rr.Header().Rrtype != dns.TypeOPT {
+			use(rr.Header().Ttl)
+		}
+	}
+	return ttl, found
 }
 
 func needLocalIPv6Listener(interceptMode string) bool {
