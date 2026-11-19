@@ -250,6 +250,46 @@ the same as an expired positive answer.
 
 These options replace `cache_ttl_override` for matching answers. They do not clamp the remaining TTL.
 
+### cache_ttl_min
+When `cache_ttl_min` is set to a positive value (in seconds), a positive answer whose TTL is lower is cached for
+`cache_ttl_min` seconds, and its records are served with that TTL. A longer TTL is not changed.
+
+The minimum applies only to a NOERROR answer with a record of the type that was asked for. NXDOMAIN, NODATA and SERVFAIL
+answers keep their own TTL, so a short negative answer is not kept for longer. NODATA includes a NOERROR answer with an
+empty answer section, and a CNAME chain to a name that has no record of the asked type.
+
+The minimum also applies to a blocked or redirected name when the resolver answers it with an address record (for
+example `0.0.0.0` or a block page IP) rather than `NXDOMAIN`. With `cache_ttl_min = 3600`, a name unblocked in the
+dashboard can stay blocked on the endpoint for up to an hour. `cache_ttl_override` behaves the same way.
+
+- Type: int
+- Required: no
+- Default: 0
+
+### cache_ttl_max
+When `cache_ttl_max` is set to a positive value (in seconds), an answer whose TTL is higher is cached for
+`cache_ttl_max` seconds, and its records are served with that TTL. A shorter TTL is not changed. The maximum applies
+to positive and negative answers.
+
+When both bounds are set and `cache_ttl_min` is higher than `cache_ttl_max`, `cache_ttl_max` wins.
+
+```toml
+[service]
+    cache_enable = true
+    # Keep answers for at least 5 minutes, and at most 1 day.
+    cache_ttl_min = 300
+    cache_ttl_max = 86400
+```
+
+- Type: int
+- Required: no
+- Default: 0
+
+`cache_ttl_min` and `cache_ttl_max` apply only to an answer whose lifetime comes from its own TTL. When
+`cache_ttl_override`, `cache_negative_ttl` or `cache_servfail_ttl` sets the lifetime of an answer, both bounds are
+ignored for it. In DNS intercept mode they also apply to answers from a VPN DNS server, after the 60 second limit on
+negative answers described under `cache_enable`.
+
 ### cache_serve_stale
 When `cache_serve_stale = true`, in cases of upstream failures (upstreams not reachable), `ctrld` will keep serving
 stale cached records (regardless of their TTLs) until upstream comes online.

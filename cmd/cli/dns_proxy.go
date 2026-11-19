@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"os/exec"
@@ -150,9 +151,10 @@ func (p *prog) addCachedResponse(key dnscache.Key, answer *dns.Msg) {
 	now := time.Now()
 	expired := now.Add(time.Duration(ttl) * time.Second)
 	p.mu.Lock()
-	cache, cachedTTL := p.cache, 0
+	cache, cachedTTL, ttlMin, ttlMax := p.cache, 0, 0, 0
 	if p.cfg != nil {
 		cachedTTL = cacheLifetime(&p.cfg.Service, answer)
+		ttlMin, ttlMax = p.cfg.Service.CacheTTLMin, p.cfg.Service.CacheTTLMax
 	}
 	p.mu.Unlock()
 	if cache == nil {
@@ -160,6 +162,8 @@ func (p *prog) addCachedResponse(key dnscache.Key, answer *dns.Msg) {
 	}
 	if cachedTTL > 0 {
 		expired = now.Add(time.Duration(cachedTTL) * time.Second)
+	} else if bounded := boundCacheTTL(answer, ttl, ttlMin, ttlMax); bounded != ttl {
+		expired = now.Add(time.Duration(bounded) * time.Second)
 	}
 	setCachedAnswerTTL(answer, now, expired)
 	cache.Add(key, dnscache.NewValue(answer, expired))
@@ -213,7 +217,8 @@ func (p *prog) addVPNDNSCachedResponse(cache dnscache.Cacher, req *dns.Msg, upst
 // cached. cache_negative_ttl, cache_servfail_ttl and cache_ttl_override apply
 // as they do to any other answer (see cacheLifetime). Without them the answer
 // is cached for its smallest record TTL, or vpnDNSDefaultTTL if it has no
-// record with a TTL.
+// record with a TTL, bounded by cache_ttl_min and cache_ttl_max (see
+// boundCacheTTL).
 //
 // A negative answer without a configured lifetime is cached for at most
 // vpnDNSDefaultTTL. Its SOA TTL is often an hour on corporate (Active
@@ -222,9 +227,10 @@ func (p *prog) addVPNDNSCachedResponse(cache dnscache.Cacher, req *dns.Msg, upst
 // VPN is still bringing up its routes, or the host was just registered.
 func (p *prog) vpnDNSCacheLifetime(answer *dns.Msg) time.Duration {
 	p.mu.Lock()
-	configured := 0
+	configured, ttlMin, ttlMax := 0, 0, 0
 	if p.cfg != nil {
 		configured = cacheLifetime(&p.cfg.Service, answer)
+		ttlMin, ttlMax = p.cfg.Service.CacheTTLMin, p.cfg.Service.CacheTTLMax
 	}
 	p.mu.Unlock()
 	if configured > 0 {
@@ -237,7 +243,13 @@ func (p *prog) vpnDNSCacheLifetime(answer *dns.Msg) time.Duration {
 	if isNegativeAnswer(answer) && ttl > vpnDNSDefaultTTL {
 		ttl = vpnDNSDefaultTTL
 	}
-	return ttl
+	secs := boundCacheTTL(answer, uint32(ttl/time.Second), ttlMin, ttlMax)
+	// boundCacheTTL leaves an answer with no record alone, but here such an
+	// answer still gets vpnDNSDefaultTTL, which cache_ttl_max also bounds.
+	if ttlMax > 0 && int64(secs) > int64(ttlMax) {
+		secs = uint32(ttlMax)
+	}
+	return time.Duration(secs) * time.Second
 }
 
 // isNegativeAnswer reports whether answer is an NXDOMAIN, a NODATA (see
@@ -270,6 +282,26 @@ func isNoData(answer *dns.Msg) bool {
 		}
 	}
 	return true
+}
+
+// boundCacheTTL applies cache_ttl_min and cache_ttl_max to ttl, the lifetime
+// that answer takes from its own records. A value of 0 or less leaves that bound
+// unset. cache_ttl_max applies to every answer with a record. cache_ttl_min
+// applies only to a positive answer (NOERROR, and not NODATA, see isNoData), so
+// that it does not keep a NXDOMAIN, NODATA or SERVFAIL for longer. When both
+// are set and cache_ttl_min is larger, cache_ttl_max wins.
+func boundCacheTTL(answer *dns.Msg, ttl uint32, ttlMin, ttlMax int) uint32 {
+	if answer == nil || len(answer.Answer)+len(answer.Ns) == 0 {
+		return ttl
+	}
+	positive := answer.Rcode == dns.RcodeSuccess && !isNoData(answer)
+	if ttlMin > 0 && positive && int64(ttl) < int64(ttlMin) {
+		ttl = uint32(min(int64(ttlMin), math.MaxUint32))
+	}
+	if ttlMax > 0 && int64(ttl) > int64(ttlMax) {
+		ttl = uint32(ttlMax)
+	}
+	return ttl
 }
 
 func (p *prog) cachedResponse(req *dns.Msg, upstream string, dns64Prefix netip.Prefix, dns64Active bool, now time.Time) (answer, stale *dns.Msg, hit, dns64Hit, dns64Bypass bool) {
