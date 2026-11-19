@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 
@@ -186,24 +187,23 @@ func (m *vpnDNSManager) refreshOnce(guardAgainstNoNameservers bool) {
 	// an unguarded/second empty discovery clears stale state below.
 	m.retainedAfterEmptyDiscovery = false
 	m.configs = configs
-	m.routes = make(map[string][]string)
 
 	// Build domain -> DNS servers mapping
 	for _, config := range configs {
 		logger.Debug().Msgf("Processing VPN interface %s with %d domains and %d servers",
 			config.InterfaceName, len(config.Domains), len(config.Servers))
-
-		for _, domain := range config.Domains {
-			domain = normalizeVPNDomain(domain)
-
-			if domain != "" {
-				m.routes[domain] = append([]string{}, config.Servers...)
-				// Tailscale routes can number in the thousands; one summary
-				// line above covers them.
-				if !tailscaleDomains[domain] {
-					logger.Debug().Msgf("Added VPN DNS route: %s -> %v", domain, config.Servers)
-				}
-			}
+	}
+	routes, shadowed := buildVPNDNSRoutes(configs)
+	m.routes = routes
+	for _, s := range shadowed {
+		logger.Debug().Msgf("Ignoring scoped resolver %v on %s for %s: %v serves it for ordinary lookups",
+			s.scopedServers, s.iface, s.domain, routes[s.domain])
+	}
+	for _, domain := range sortedRouteDomains(routes) {
+		// Tailscale routes can number in the thousands; one summary line
+		// above covers them.
+		if !tailscaleDomains[domain] {
+			logger.Debug().Msgf("Added VPN DNS route: %s -> %v", domain, routes[domain])
 		}
 	}
 
@@ -303,16 +303,7 @@ func (m *vpnDNSManager) RefreshRoutesOnly() (routes, domainlessServers, exemptio
 
 	m.retainedAfterEmptyDiscovery = false
 	m.configs = configs
-	m.routes = make(map[string][]string)
-
-	for _, config := range configs {
-		for _, domain := range config.Domains {
-			domain = normalizeVPNDomain(domain)
-			if domain != "" {
-				m.routes[domain] = append([]string{}, config.Servers...)
-			}
-		}
-	}
+	m.routes, _ = buildVPNDNSRoutes(configs)
 
 	var domainless []string
 	seenDomainless := make(map[string]bool)
@@ -408,6 +399,54 @@ func (m *vpnDNSManager) VPNDNSReachable() {
 
 // normalizeVPNDomain accepts OS suffix and Linux routing-domain spellings.
 // The root alone is not a split-DNS route (including the Linux ~. catch-all).
+// scopedRouteShadow records a scoped resolver's domain that a non-scoped
+// resolver already serves, for logging.
+type scopedRouteShadow struct {
+	domain        string
+	iface         string
+	scopedServers []string
+}
+
+// buildVPNDNSRoutes maps each discovered domain to its DNS servers.
+//
+// A scoped resolver (macOS "for scoped queries") is used by the OS only for
+// lookups bound to its interface. When a non-scoped resolver also claims the
+// domain, ordinary lookups go to the non-scoped one, so ctrld must too: a home
+// router handing out the company's domain must not take it from the VPN
+// (customer report, ctrld v1.5.11). A scoped resolver still provides a route
+// for a domain no non-scoped resolver claims, as before. Among resolvers of
+// the same kind the last one wins, as before.
+func buildVPNDNSRoutes(configs []ctrld.VPNDNSConfig) (map[string][]string, []scopedRouteShadow) {
+	routes := make(map[string][]string)
+	fromScoped := make(map[string]bool)
+	var shadowed []scopedRouteShadow
+	for _, config := range configs {
+		for _, domain := range config.Domains {
+			domain = normalizeVPNDomain(domain)
+			if domain == "" {
+				continue
+			}
+			if _, ok := routes[domain]; ok && config.Scoped && !fromScoped[domain] {
+				shadowed = append(shadowed, scopedRouteShadow{domain, config.InterfaceName, config.Servers})
+				continue
+			}
+			routes[domain] = append([]string{}, config.Servers...)
+			fromScoped[domain] = config.Scoped
+		}
+	}
+	return routes, shadowed
+}
+
+// sortedRouteDomains returns the route domains in a stable order for logging.
+func sortedRouteDomains(routes map[string][]string) []string {
+	domains := make([]string, 0, len(routes))
+	for d := range routes {
+		domains = append(domains, d)
+	}
+	sort.Strings(domains)
+	return domains
+}
+
 func normalizeVPNDomain(domain string) string {
 	domain = strings.TrimPrefix(domain, "~")
 	domain = strings.TrimPrefix(domain, ".")

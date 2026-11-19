@@ -131,6 +131,7 @@ func parseScutilOutput(ctx context.Context, output string) []VPNDNSConfig {
 				InterfaceName: ifaceName,
 				Servers:       resolver.Servers,
 				Domains:       resolver.Domains,
+				Scoped:        resolver.Scoped(),
 			}
 
 			vpnConfigs = append(vpnConfigs, config)
@@ -205,6 +206,18 @@ type resolverInfo struct {
 	Servers       []string
 	Domains       []string
 	Flags         string // Raw flags line (e.g., "Supplemental, Request A records")
+}
+
+// Scoped reports whether macOS uses this resolver only for lookups bound to
+// its interface. Every entry under "DNS configuration (for scoped queries)"
+// carries the Scoped flag.
+func (r *resolverInfo) Scoped() bool {
+	for _, f := range strings.Split(r.Flags, ",") {
+		if strings.TrimSpace(f) == "Scoped" {
+			return true
+		}
+	}
+	return false
 }
 
 // isSplitDNSResolver reports whether a scutil --dns resolver entry represents a
