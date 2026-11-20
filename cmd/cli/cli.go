@@ -38,8 +38,8 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
-	"tailscale.com/logtail/backoff"
 	"tailscale.com/net/netmon"
+	"tailscale.com/util/backoff"
 
 	"github.com/Control-D-Inc/ctrld"
 	"github.com/Control-D-Inc/ctrld/internal/controld"

@@ -263,7 +263,7 @@ func TestDNS64NetworkChangeInvalidatesPrefix(t *testing.T) {
 	p.dns64.checkedAt = time.Now()
 	p.dns64.discovering = true
 
-	delta := &netmon.ChangeDelta{
+	delta := &networkChangeDelta{
 		Old: &netmon.State{DefaultRouteInterface: "en0", HaveV6: true, InterfaceIPs: map[string][]netip.Prefix{"en0": {netip.MustParsePrefix("2001:db8:1::1/64")}}},
 		New: &netmon.State{DefaultRouteInterface: "en0", HaveV6: true, InterfaceIPs: map[string][]netip.Prefix{"en0": {netip.MustParsePrefix("2001:db8:2::1/64")}}},
 	}

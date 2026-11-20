@@ -1,5 +1,8 @@
-// Copyright (c) Tailscale Inc & AUTHORS
+// Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
+
+// ctrld: same constraint as direct.go, so go vet passes for android (CI check:android-arm64).
+//go:build !android && !ios
 
 package dns
 

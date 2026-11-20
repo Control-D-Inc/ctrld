@@ -54,7 +54,7 @@ func TestNetworkShutdownRejectsLateMonitorPublication(t *testing.T) {
 	p.closeNetMonitor()
 	// A zero monitor is never started or closed: on rejected publication the
 	// initializer retains ownership. No OS monitor or DNS policy is installed.
-	if p.setNetMonitor(new(netmon.Monitor)) {
+	if p.setNetMonitor(new(majorChangeMonitor)) {
 		t.Fatal("monitor published after shutdown")
 	}
 	if p.netMonitor != nil {
@@ -76,7 +76,7 @@ func TestNetworkShutdownDrainsCallbacksAndConcurrentClosers(t *testing.T) {
 	var calls atomic.Int32
 	// Stub the entire callback body before any platform or DNS boundary. This
 	// is the same wrapper used by RegisterChangeCallback in production.
-	callback := p.networkChangeCallback(func(*netmon.ChangeDelta) {
+	callback := p.networkChangeCallback(func(*networkChangeDelta) {
 		calls.Add(1)
 		close(entered)
 		<-release
@@ -113,7 +113,7 @@ func TestNetworkShutdownCancelsAndDrainsRecovery(t *testing.T) {
 
 func TestNetworkShutdownDrainsDeferredRecovery(t *testing.T) {
 	testNetworkShutdownCancelsAndDrainsRecovery(t, func(p *prog) {
-		p.networkChangeCallback(func(*netmon.ChangeDelta) { p.debounceRecovery(p.networkAcceptedGen.Load()) })(nil)
+		p.networkChangeCallback(func(*networkChangeDelta) { p.debounceRecovery(p.networkAcceptedGen.Load()) })(nil)
 	})
 }
 
@@ -236,13 +236,13 @@ func TestNetworkShutdownRejectsRecoveryAdmittedBeforeClose(t *testing.T) {
 }
 
 type shutdownTestMonitor struct {
-	callback       netmon.ChangeFunc
+	callback       networkChangeFunc
 	starts, closes int
 }
 
 func (m *shutdownTestMonitor) Start()       { m.starts++ }
 func (m *shutdownTestMonitor) Close() error { m.closes++; return nil }
-func (m *shutdownTestMonitor) RegisterChangeCallback(fn netmon.ChangeFunc) func() {
+func (m *shutdownTestMonitor) RegisterChangeCallback(fn networkChangeFunc) func() {
 	m.callback = fn
 	return func() {}
 }
@@ -278,7 +278,7 @@ func TestNetworkMonitorProductionPublicationAndCallbackFence(t *testing.T) {
 		}
 		// Exercise the callback captured from the actual production registration.
 		// Removing its wrapper reaches the panic above, before any OS mutation.
-		m.callback(&netmon.ChangeDelta{})
+		m.callback(&networkChangeDelta{})
 	}
 }
 
@@ -319,7 +319,7 @@ func TestNetworkShutdownDrainsBeforeOSRestoration(t *testing.T) {
 	p := &prog{cfg: &ctrld.Config{}, dnsWatcherStopCh: make(chan struct{})}
 	entered, release, restored := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	p.onStopped = []func(){func() { close(restored) }}
-	go p.networkChangeCallback(func(*netmon.ChangeDelta) { close(entered); <-release })(nil)
+	go p.networkChangeCallback(func(*networkChangeDelta) { close(entered); <-release })(nil)
 	waitNetworkShutdownSignal(t, entered, "callback entry")
 	done := make(chan struct{})
 	go func() { _ = p.restoreOSState(); close(done) }()

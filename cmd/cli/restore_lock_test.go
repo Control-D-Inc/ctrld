@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/Control-D-Inc/ctrld"
-	"tailscale.com/net/netmon"
 )
 
 func TestRestoreOSStateReleasesMutexBeforeCallbackDrain(t *testing.T) {
@@ -20,7 +19,7 @@ func TestRestoreOSStateReleasesMutexBeforeCallbackDrain(t *testing.T) {
 		}
 		restoreCalls.Add(1)
 	}}
-	go p.networkChangeCallback(func(*netmon.ChangeDelta) {
+	go p.networkChangeCallback(func(*networkChangeDelta) {
 		close(entered)
 		<-resume
 		// This callback was admitted before shutdown. It must be able to take

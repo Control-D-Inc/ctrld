@@ -9,13 +9,13 @@ import (
 )
 
 type sourceTestMonitor struct {
-	callback netmon.ChangeFunc
+	callback networkChangeFunc
 	started  bool
 }
 
 func (*sourceTestMonitor) Close() error { return nil }
 
-func (m *sourceTestMonitor) RegisterChangeCallback(fn netmon.ChangeFunc) func() {
+func (m *sourceTestMonitor) RegisterChangeCallback(fn networkChangeFunc) func() {
 	m.callback = fn
 	return func() {}
 }
@@ -44,7 +44,7 @@ func TestNetworkMonitorRegistersSourceCleanup(t *testing.T) {
 	if !mon.started || mon.callback == nil {
 		t.Fatal("monitor did not register/start")
 	}
-	mon.callback(&netmon.ChangeDelta{
+	mon.callback(&networkChangeDelta{
 		Old: sourceTestState("en0", true, "192.0.2.10/24", "2001:db8::10/64"),
 		New: sourceTestState("en0", true, "2001:db8::10/64"),
 	})

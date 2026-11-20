@@ -82,7 +82,7 @@ func interfaceClass(name string, virtual bool) string {
 // baseline in place. A major whose Old is the cache of the epoch before
 // continues from the last reported state of that epoch, so a change that a
 // minor callback reported does not appear again.
-func (p *prog) deltaBeforeState(delta *netmon.ChangeDelta, epoch *netmon.State, current, major bool) *netmon.State {
+func (p *prog) deltaBeforeState(delta *networkChangeDelta, epoch *netmon.State, current, major bool) *netmon.State {
 	before := p.networkDeltaState
 	switch {
 	case before == nil:

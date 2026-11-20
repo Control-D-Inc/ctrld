@@ -333,7 +333,7 @@ func (p *prog) resetDNS64State() {
 	p.dns64.mu.Unlock()
 }
 
-func dns64RouteStateChanged(delta *netmon.ChangeDelta) bool {
+func dns64RouteStateChanged(delta *networkChangeDelta) bool {
 	if delta == nil || delta.Old == nil || delta.New == nil {
 		return true
 	}
@@ -373,7 +373,7 @@ func dns64StateHasCLAT(state *netmon.State) bool {
 	return false
 }
 
-func (p *prog) handleDNS64NetworkChange(delta *netmon.ChangeDelta, major bool) {
+func (p *prog) handleDNS64NetworkChange(delta *networkChangeDelta, major bool) {
 	if major || dns64RouteStateChanged(delta) {
 		p.resetDNS64State()
 	}

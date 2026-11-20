@@ -9,6 +9,7 @@ import (
 	"tailscale.com/control/controlknobs"
 	"tailscale.com/health"
 	"tailscale.com/util/dnsname"
+	"tailscale.com/util/syspolicy/policyclient"
 
 	"github.com/Control-D-Inc/ctrld/internal/dns"
 )
@@ -51,5 +52,5 @@ func shouldWatchResolvconf() bool {
 
 // newLoopbackOSConfigurator creates an OSConfigurator for DNS management using the "lo" interface.
 func newLoopbackOSConfigurator() (dns.OSConfigurator, error) {
-	return dns.NewOSConfigurator(noopLogf, &health.Tracker{}, &controlknobs.Knobs{}, "lo")
+	return dns.NewOSConfigurator(noopLogf, &health.Tracker{}, nil, policyclient.NoPolicyClient{}, &controlknobs.Knobs{}, "lo")
 }

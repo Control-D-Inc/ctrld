@@ -22,10 +22,9 @@ func TestNetmonMinorAndWakeSnapshotReconciliation(t *testing.T) {
 			major := false
 			networkChangeValidInterfacesFn = func() map[string]struct{} { return map[string]struct{}{} }
 			calls := 0
-			networkChangeIgnoredInterceptFn = func(*prog, *netmon.ChangeDelta, time.Time) { calls++ }
+			networkChangeIgnoredInterceptFn = func(*prog, *networkChangeDelta, time.Time) { calls++ }
 			p := &prog{cfg: &ctrld.Config{}, dnsInterceptState: &interceptStateStub{}}
-			delta := &netmon.ChangeDelta{Monitor: mon, Old: old, New: &next, TimeJumped: timeJump}
-			//lint:ignore SA1019 This fixture reproduces netmon v1.74.0's legacy wake flag.
+			delta := &networkChangeDelta{Monitor: mon, Old: old, New: &next, TimeJumped: timeJump}
 			delta.Major = timeJump
 			p.handleNetworkChange(delta, major)
 			if calls != 1 {
@@ -45,9 +44,9 @@ func TestIgnoredDeltaPreservesAcceptedRecovery(t *testing.T) {
 	networkChangeReconcileFn = (*prog).reconcileNetworkChange // Real accepted-path wiring, with recovery stubbed below.
 	p := &prog{cfg: &ctrld.Config{}}
 	a := sourceTestState("en0", true, "192.0.2.20/24")
-	p.handleNetworkChange(&netmon.ChangeDelta{Old: sourceTestState("en0", true, "192.0.2.10/24"), New: a}, true)
+	p.handleNetworkChange(&networkChangeDelta{Old: sourceTestState("en0", true, "192.0.2.10/24"), New: a}, true)
 	b := sourceTestState("en0", true, "192.0.2.20/24")
-	p.handleNetworkChange(&netmon.ChangeDelta{Old: a, New: b}, false)
+	p.handleNetworkChange(&networkChangeDelta{Old: a, New: b}, false)
 	select {
 	case <-calls:
 	case <-time.After(1200 * time.Millisecond):
@@ -68,10 +67,10 @@ func TestIgnoredDeltaPreservesValidPendingSource(t *testing.T) {
 	a := sourceTestState("en0", true, "192.0.2.20/24")
 	go func() {
 		defer close(done)
-		p.handleNetworkChange(&netmon.ChangeDelta{Old: sourceTestState("en0", true, "192.0.2.10/24"), New: a}, true)
+		p.handleNetworkChange(&networkChangeDelta{Old: sourceTestState("en0", true, "192.0.2.10/24"), New: a}, true)
 	}()
 	<-entered
-	p.handleNetworkChange(&netmon.ChangeDelta{Old: a, New: sourceTestState("en0", true, "192.0.2.20/24")}, false)
+	p.handleNetworkChange(&networkChangeDelta{Old: a, New: sourceTestState("en0", true, "192.0.2.20/24")}, false)
 	close(release)
 	<-done
 	if !ctrld.GetDefaultLocalIPv4().Equal(net.ParseIP("192.0.2.20")) || len(reconciled) != 1 {
@@ -98,10 +97,10 @@ func TestNewAcceptedDeltaSupersedesPendingAcceptedSource(t *testing.T) {
 	a := sourceTestState("en0", true, "192.0.2.20/24")
 	go func() {
 		defer close(done)
-		p.handleNetworkChange(&netmon.ChangeDelta{Old: sourceTestState("en0", true, "192.0.2.10/24"), New: a}, true)
+		p.handleNetworkChange(&networkChangeDelta{Old: sourceTestState("en0", true, "192.0.2.10/24"), New: a}, true)
 	}()
 	<-entered
-	p.handleNetworkChange(&netmon.ChangeDelta{Old: a, New: sourceTestState("en0", true, "192.0.2.30/24")}, true)
+	p.handleNetworkChange(&networkChangeDelta{Old: a, New: sourceTestState("en0", true, "192.0.2.30/24")}, true)
 	close(release)
 	<-done
 	if !ctrld.GetDefaultLocalIPv4().Equal(net.ParseIP("192.0.2.30")) || len(reconciled) != 1 || <-reconciled != 2 {
@@ -114,7 +113,7 @@ func TestSourceCommitUsesCurrentMajorEpoch(t *testing.T) {
 	latest := mon.InterfaceState()
 	minor := *latest
 	p := &prog{networkSourceState: &minor, networkSourceEpoch: latest}
-	delta := &netmon.ChangeDelta{Monitor: mon, Old: latest, New: &minor}
+	delta := &networkChangeDelta{Monitor: mon, Old: latest, New: &minor}
 	if p.sourceCommitState(delta) != &minor {
 		t.Fatal("discarded the observed minor update within the current epoch")
 	}
@@ -122,7 +121,7 @@ func TestSourceCommitUsesCurrentMajorEpoch(t *testing.T) {
 	if p.sourceCommitState(delta) != latest {
 		t.Fatal("did not refresh from a newer major epoch")
 	}
-	if networkSnapshotCurrent(&netmon.ChangeDelta{Monitor: mon, Old: &minor, New: &minor}, false, latest) {
+	if networkSnapshotCurrent(&networkChangeDelta{Monitor: mon, Old: &minor, New: &minor}, false, latest) {
 		t.Fatal("accepted a minor callback from an obsolete major epoch")
 	}
 }

@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/kardianos/service"
-	"tailscale.com/logtail/backoff"
+	"tailscale.com/util/backoff"
 
 	"github.com/Control-D-Inc/ctrld"
 	"github.com/Control-D-Inc/ctrld/internal/router/dnsmasq"

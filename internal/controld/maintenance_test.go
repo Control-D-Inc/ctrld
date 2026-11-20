@@ -27,7 +27,7 @@ func TestIsMaintenanceByMessage(t *testing.T) {
 	}{
 		{"the reported answer", maintenanceErr(http.StatusServiceUnavailable, 0, reportedMaintenanceMessage), true},
 		{"carried on a client-error status", maintenanceErr(http.StatusBadRequest, 40003, reportedMaintenanceMessage), true},
-		{"wrapped", fmt.Errorf("fetching config: %w", maintenanceErr(503, 0, reportedMaintenanceMessage)), true},
+		{"wrapped", fmt.Errorf("fetching config: %w", error(maintenanceErr(503, 0, reportedMaintenanceMessage))), true},
 		{"a device rejection is not maintenance", maintenanceErr(http.StatusNotFound, InvalidConfigCode, "device does not exist"), false},
 		{"an empty message is not maintenance", maintenanceErr(http.StatusBadGateway, 0, ""), false},
 		{"a plain error is not maintenance", errors.New("dial tcp: connection refused"), false},
@@ -79,7 +79,7 @@ func TestIsMaintenanceFromHardMaintenanceResponse(t *testing.T) {
 	if errResp.StatusCode != http.StatusServiceUnavailable || errResp.ErrorField.Code != MaintenanceCode {
 		t.Fatalf("errResp = %+v", errResp)
 	}
-	if !IsMaintenance(fmt.Errorf("fetching config: %w", errResp)) {
+	if !IsMaintenance(fmt.Errorf("fetching config: %w", error(errResp))) {
 		t.Fatal("the hard maintenance answer was not classified as maintenance")
 	}
 }

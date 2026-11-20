@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
-	"tailscale.com/logtail/backoff"
+	"tailscale.com/util/backoff"
 )
 
 const (

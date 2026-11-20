@@ -8,7 +8,7 @@ import (
 	"os/exec"
 	"time"
 
-	"tailscale.com/logtail/backoff"
+	"tailscale.com/util/backoff"
 
 	"github.com/Control-D-Inc/ctrld/internal/router/nvram"
 )

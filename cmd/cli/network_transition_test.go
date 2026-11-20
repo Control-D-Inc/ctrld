@@ -113,8 +113,8 @@ func TestNetworkChangeSourceLifecycle(t *testing.T) {
 				}
 				assertSources()
 			}
-			networkChangeIgnoredInterceptFn = func(_ *prog, _ *netmon.ChangeDelta, _ time.Time) { ignored++; assertSources() }
-			p.handleNetworkChange(&netmon.ChangeDelta{Old: sourceTestState("en0", true, v4+"/24", v6+"/64"), New: tt.newState}, true)
+			networkChangeIgnoredInterceptFn = func(_ *prog, _ *networkChangeDelta, _ time.Time) { ignored++; assertSources() }
+			p.handleNetworkChange(&networkChangeDelta{Old: sourceTestState("en0", true, v4+"/24", v6+"/64"), New: tt.newState}, true)
 			assertSources()
 			wantAccepted, wantIgnored := 0, 0
 			if tt.outcome == "accepted" {
@@ -172,8 +172,8 @@ func TestNetworkChangeDoesNotRestoreDownDefaultRouteSources(t *testing.T) {
 			t.Error("down-interface sources reintroduced before recovery")
 		}
 	}
-	networkChangeIgnoredInterceptFn = func(_ *prog, _ *netmon.ChangeDelta, _ time.Time) { t.Fatal("accepted delta was ignored") }
-	(&prog{cfg: &ctrld.Config{}, dnsInterceptState: &interceptStateStub{}}).handleNetworkChange(&netmon.ChangeDelta{Old: old, New: newState}, true)
+	networkChangeIgnoredInterceptFn = func(_ *prog, _ *networkChangeDelta, _ time.Time) { t.Fatal("accepted delta was ignored") }
+	(&prog{cfg: &ctrld.Config{}, dnsInterceptState: &interceptStateStub{}}).handleNetworkChange(&networkChangeDelta{Old: old, New: newState}, true)
 	if called != 1 {
 		t.Fatalf("reconciliation called %d times", called)
 	}
@@ -188,8 +188,8 @@ func TestNetworkChangeSourceMovedToUpInterface(t *testing.T) {
 	state.InterfaceIPs["utun0"] = state.InterfaceIPs["en0"]
 	called := 0
 	networkChangeReconcileFn = func(_ *prog, _ uint64) { t.Fatal("unexpected recovery") }
-	networkChangeIgnoredInterceptFn = func(_ *prog, _ *netmon.ChangeDelta, _ time.Time) { called++ }
-	(&prog{cfg: &ctrld.Config{}, dnsInterceptState: &interceptStateStub{}}).handleNetworkChange(&netmon.ChangeDelta{Old: state, New: state}, false)
+	networkChangeIgnoredInterceptFn = func(_ *prog, _ *networkChangeDelta, _ time.Time) { called++ }
+	(&prog{cfg: &ctrld.Config{}, dnsInterceptState: &interceptStateStub{}}).handleNetworkChange(&networkChangeDelta{Old: state, New: state}, false)
 	if called != 1 || !ctrld.GetDefaultLocalIPv4().Equal(net.ParseIP("192.0.2.10")) {
 		t.Fatal("valid source on another up interface was cleared")
 	}

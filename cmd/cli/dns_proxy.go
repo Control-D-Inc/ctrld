@@ -2189,8 +2189,8 @@ func FlushDNSCache() error {
 
 // networkChangeCallback fences even callbacks already dispatched by netmon
 // when Close begins. The monitor does not track those callback goroutines.
-func (p *prog) networkChangeCallback(fn netmon.ChangeFunc) netmon.ChangeFunc {
-	return func(delta *netmon.ChangeDelta) {
+func (p *prog) networkChangeCallback(fn networkChangeFunc) networkChangeFunc {
+	return func(delta *networkChangeDelta) {
 		if !p.beginNetworkActivity() {
 			return
 		}
@@ -2208,7 +2208,7 @@ func (p *prog) monitorNetworkChanges() error {
 	if err != nil {
 		return fmt.Errorf("creating network monitor: %w", err)
 	}
-	mon.RegisterChangeCallback(p.networkChangeCallback(func(delta *netmon.ChangeDelta) {
+	mon.RegisterChangeCallback(p.networkChangeCallback(func(delta *networkChangeDelta) {
 		p.handleNetworkChange(delta, mon.IsMajorChangeFrom(delta.Old, delta.New))
 	}))
 	if !p.setNetMonitor(mon) {
@@ -2222,7 +2222,7 @@ func (p *prog) monitorNetworkChanges() error {
 }
 
 // handleNetworkChange is the network monitor callback, kept separate for synthetic deltas.
-func (p *prog) handleNetworkChange(delta *netmon.ChangeDelta, isMajorChange bool) {
+func (p *prog) handleNetworkChange(delta *networkChangeDelta, isMajorChange bool) {
 	// netmon v1.74.0 dispatches callbacks concurrently and caches only major
 	// snapshots. Minor events refer to that cache through Old. The synthetic
 	// delta.Major flag after a time jump does not change the cache.
@@ -2548,7 +2548,7 @@ func (p *prog) reconcileNetworkChange(transitionID uint64) {
 // handleDNSInterceptIgnoredNetworkChange runs the DNS-intercept work for a
 // network delta that did not affect a usable interface. Keeping this path in a
 // method lets tests exercise the callback wiring with synthetic deltas.
-func (p *prog) handleDNSInterceptIgnoredNetworkChange(delta *netmon.ChangeDelta, now time.Time) {
+func (p *prog) handleDNSInterceptIgnoredNetworkChange(delta *networkChangeDelta, now time.Time) {
 	reconcileNow := false
 	// Stabilization owns PF repair. Do not consume the next leading-edge slot
 	// until an ignored delta can actually perform the corresponding PF check.
