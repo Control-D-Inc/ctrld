@@ -192,6 +192,10 @@ A response is cached for the smallest TTL among its records (for example, the ad
 For a negative response, the SOA `MINIMUM` field also limits this lifetime (RFC 2308). Records served from the cache never have a TTL
 longer than the upstream gave them.
 
+In DNS intercept mode, an answer from a VPN DNS server takes the same lifetime, except that a negative response is cached
+for at most 60 seconds when `cache_negative_ttl` and `cache_ttl_override` are not set. The cache is not cleared when a VPN connects
+or disconnects, so a short limit keeps an `NXDOMAIN` seen while the VPN comes up from lasting for the SOA TTL (often an hour).
+
 - Type: boolean
 - Required: no
 - Default: false

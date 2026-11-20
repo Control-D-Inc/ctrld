@@ -191,6 +191,68 @@ func cacheLifetime(svc *ctrld.ServiceConfig, answer *dns.Msg) int {
 	return svc.CacheTTLOverride
 }
 
+// vpnDNSDefaultTTL is the cache lifetime of a VPN DNS answer with no record
+// TTL, and the longest a negative VPN DNS answer is cached when no cache_*
+// option sets its lifetime (see vpnDNSCacheLifetime).
+const vpnDNSDefaultTTL = 60 * time.Second
+
+// addVPNDNSCachedResponse caches answer, from a VPN DNS server, under the
+// cache key of every upstream, for vpnDNSCacheLifetime. Like addCachedResponse,
+// it sets the record TTLs to that lifetime, so the reply sent now does not
+// carry a TTL longer than ctrld keeps the answer.
+func (p *prog) addVPNDNSCachedResponse(cache dnscache.Cacher, req *dns.Msg, upstreams []string, answer *dns.Msg) {
+	now := time.Now()
+	expire := now.Add(p.vpnDNSCacheLifetime(answer))
+	setCachedAnswerTTL(answer, now, expire)
+	for _, upstream := range upstreams {
+		cache.Add(dnscache.NewKey(req, upstream), dnscache.NewValue(answer, expire))
+	}
+}
+
+// vpnDNSCacheLifetime returns how long an answer from a VPN DNS server is
+// cached. cache_negative_ttl, cache_servfail_ttl and cache_ttl_override apply
+// as they do to any other answer (see cacheLifetime). Without them the answer
+// is cached for its smallest record TTL, or vpnDNSDefaultTTL if it has no
+// record with a TTL.
+//
+// A negative answer without a configured lifetime is cached for at most
+// vpnDNSDefaultTTL. Its SOA TTL is often an hour on corporate (Active
+// Directory) zones, the cache is not purged when a VPN connects or
+// disconnects, and an NXDOMAIN from a VPN DNS server is often transient: the
+// VPN is still bringing up its routes, or the host was just registered.
+func (p *prog) vpnDNSCacheLifetime(answer *dns.Msg) time.Duration {
+	p.mu.Lock()
+	configured := 0
+	if p.cfg != nil {
+		configured = cacheLifetime(&p.cfg.Service, answer)
+	}
+	p.mu.Unlock()
+	if configured > 0 {
+		return time.Duration(configured) * time.Second
+	}
+	ttl := vpnDNSDefaultTTL
+	if v, ok := minTTLFromMsg(answer); ok {
+		ttl = time.Duration(v) * time.Second
+	}
+	if isNegativeAnswer(answer) && ttl > vpnDNSDefaultTTL {
+		ttl = vpnDNSDefaultTTL
+	}
+	return ttl
+}
+
+// isNegativeAnswer reports whether answer is an NXDOMAIN, a NODATA (see
+// isNoData) or a SERVFAIL, the answers that cacheLifetime gives
+// cache_negative_ttl or cache_servfail_ttl.
+func isNegativeAnswer(answer *dns.Msg) bool {
+	switch answer.Rcode {
+	case dns.RcodeNameError, dns.RcodeServerFailure:
+		return true
+	case dns.RcodeSuccess:
+		return isNoData(answer)
+	}
+	return false
+}
+
 // isNoData reports whether a NOERROR answer has no record of the asked type
 // (RFC 2308 section 2.2): an empty answer section, or only a CNAME chain to a
 // name without that type. A CNAME or ANY question is answered by any record.
@@ -903,13 +965,7 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 					p.vpnDNS.VPNDNSReachable()
 					ctrld.Log(ctx, mainLog.Load().Debug(), "VPN DNS query successful")
 					if cacheable {
-						ttl := 60 * time.Second
-						if v, ok := minTTLFromMsg(answer); ok {
-							ttl = time.Duration(v) * time.Second
-						}
-						for _, upstream := range upstreams {
-							cache.Add(dnscache.NewKey(req.msg, upstream), dnscache.NewValue(answer, time.Now().Add(ttl)))
-						}
+						p.addVPNDNSCachedResponse(cache, req.msg, upstreams, answer)
 					}
 					return &proxyResponse{answer: answer}
 				}
