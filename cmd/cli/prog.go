@@ -100,21 +100,23 @@ const (
 )
 
 type prog struct {
-	mu                   sync.Mutex
-	waitCh               chan struct{}
-	stopCh               chan struct{}
-	pinCodeValidCh       chan struct{}
-	reloadCh             chan struct{} // For Windows.
-	reloadDoneCh         chan reloadDone
-	apiReloadCh          chan *ctrld.Config
-	apiForceReloadCh     chan struct{}
-	apiForceReloadGroup  singleflight.Group
-	logConn              net.Conn
-	logConnMu            sync.Mutex
-	cs                   *controlServer
-	csSetDnsDone         chan struct{}
-	csSetDnsOk           bool
-	dnsWg                sync.WaitGroup
+	mu                  sync.Mutex
+	waitCh              chan struct{}
+	stopCh              chan struct{}
+	pinCodeValidCh      chan struct{}
+	reloadCh            chan struct{} // For Windows.
+	reloadDoneCh        chan reloadDone
+	apiReloadCh         chan *ctrld.Config
+	apiForceReloadCh    chan struct{}
+	apiForceReloadGroup singleflight.Group
+	logConn             net.Conn
+	logConnMu           sync.Mutex
+	cs                  *controlServer
+	csSetDnsDone        chan struct{}
+	csSetDnsOk          bool
+	dnsWg               sync.WaitGroup
+	// upstreamWarmUp tracks the upstream warm-ups that setupUpstream starts.
+	upstreamWarmUp       sync.WaitGroup
 	dnsWatcherClosedOnce sync.Once
 	dnsWatcherStopCh     chan struct{}
 	rc                   *controld.ResolverConfig
@@ -1095,7 +1097,11 @@ func (p *prog) setupUpstream(cfg *ctrld.Config) {
 			bootstrapEvent().Str("bootstrap_ip", uc.BootstrapIP).Msgf("using bootstrap IP for upstream.%s", n)
 		}
 		uc.SetCertPool(rootCertPool)
-		go uc.Ping()
+		p.upstreamWarmUp.Add(1)
+		go func() {
+			defer p.upstreamWarmUp.Done()
+			uc.Ping()
+		}()
 
 		if canBeLocalUpstream(uc.Domain) {
 			localUpstreams = append(localUpstreams, upstreamPrefix+n)
@@ -1378,9 +1384,38 @@ func (p *prog) run(reload bool, reloadCh chan struct{}) {
 		p.initLogging(false)
 		p.closeLogConn()
 		p.startAPIConfigReload()
+		p.waitUpstreamWarmUp(upstreamWarmUpTimeout)
 		p.startOSState(func() { postRunFn(p) })
 	}
 	wg.Wait()
+}
+
+// upstreamWarmUpTimeout bounds how long the first start waits for the
+// upstream warm-ups before it takes over the DNS of the host.
+const upstreamWarmUpTimeout = 5 * time.Second
+
+// waitUpstreamWarmUp waits up to timeout for the upstream warm-ups, or until a
+// stop is requested. The first handshake to an encrypted upstream verifies its
+// certificate, and on Windows that can make the OS look up hosts such as
+// ctldl.windowsupdate.com. Once ctrld has taken over the DNS of the host those
+// lookups come back to ctrld, which cannot answer them until the same
+// handshake completes, so the first queries stall until they time out. Doing
+// the handshake while the original DNS is still in place avoids that.
+func (p *prog) waitUpstreamWarmUp(timeout time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		p.upstreamWarmUp.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		mainLog.Load().Debug().Msgf("upstream warm-up still running after %s; continuing", timeout)
+	case <-p.stopCh:
+	case <-p.runAbortCh:
+	}
 }
 
 // dnsConfigChangedMessage names the journal event of the resolver table of the

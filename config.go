@@ -861,7 +861,7 @@ func (uc *UpstreamConfig) newDOHTransport(addrs []string) *http.Transport {
 	return transport
 }
 
-// Ping warms up the connection to DoH/DoH3 upstream.
+// Ping warms up the connection to a DoH, DoH3 or DoQ upstream.
 func (uc *UpstreamConfig) Ping() {
 	if err := uc.ping(); err != nil {
 		ProxyLogger.Load().Debug().Err(err).Msgf("upstream ping failed: %s", uc.Endpoint)
@@ -900,6 +900,14 @@ func (uc *UpstreamConfig) ping() error {
 		return nil
 	}
 
+	warmUp := func(f func(context.Context) error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := f(ctx); err != nil {
+			ProxyLogger.Load().Debug().Err(err).Msgf("upstream warm-up failed: %s", uc.Endpoint)
+		}
+	}
+
 	for _, typ := range []uint16{dns.TypeA, dns.TypeAAAA} {
 		switch uc.Type {
 		case ResolverTypeDOH:
@@ -911,9 +919,12 @@ func (uc *UpstreamConfig) ping() error {
 				return err
 			}
 		case ResolverTypeDOQ:
-			// For DoQ, we just ensure transport is set up by calling doqTransport
-			// DoQ doesn't use HTTP, so we can't ping it the same way
-			_ = uc.doqTransport(typ)
+			// DoQ has no HTTP request to send, so complete a handshake
+			// instead. A failure is not an upstream failure: the first
+			// query dials again.
+			if pool := uc.doqTransport(typ); pool != nil {
+				warmUp(pool.warmUp)
+			}
 		case ResolverTypeDOT:
 			// For DoT, we just ensure transport is set up by calling dotTransport
 			// DoT doesn't use HTTP, so we can't ping it the same way

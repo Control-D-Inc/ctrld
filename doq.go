@@ -254,6 +254,30 @@ func (p *doqConnPool) doResolve(ctx context.Context, msg *dns.Msg) (*dns.Msg, er
 	return answer, nil
 }
 
+// warmUp completes one QUIC handshake and keeps the connection in the pool.
+// The handshake verifies the server certificate, and on Windows that can
+// make the OS fetch certificate data over the network. Doing it before ctrld
+// takes over the system DNS keeps those lookups from routing back into the
+// handshake that is waiting for them.
+func (p *doqConnPool) warmUp(ctx context.Context) error {
+	conn, err := p.getConn(ctx)
+	if err != nil {
+		return err
+	}
+	select {
+	case <-conn.HandshakeComplete():
+	case <-ctx.Done():
+		p.putConn(conn, false)
+		return ctx.Err()
+	}
+	if err := conn.Context().Err(); err != nil {
+		p.putConn(conn, false)
+		return context.Cause(conn.Context())
+	}
+	p.putConn(conn, true)
+	return nil
+}
+
 // getConn gets a QUIC connection from the pool or creates a new one.
 // A connection is taken from the channel while in use; putConn returns it.
 func (p *doqConnPool) getConn(ctx context.Context) (*quic.Conn, error) {
