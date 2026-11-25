@@ -120,6 +120,9 @@ type prog struct {
 	dnsWatcherClosedOnce sync.Once
 	dnsWatcherStopCh     chan struct{}
 	rc                   *controld.ResolverConfig
+	// networkBound decides whether a Network Bound profile is enforced on
+	// the current network.
+	networkBound networkBoundState
 
 	cfg                       *ctrld.Config
 	localUpstreams            []string
@@ -601,6 +604,7 @@ func (p *prog) runWait() {
 					p.mu.Lock()
 					p.rc = rc
 					p.mu.Unlock()
+					p.applyNetworkBound(rc)
 				}
 			}
 		}
@@ -965,6 +969,9 @@ func (p *prog) apiConfigReload() {
 		rc := p.rc
 		p.rc = resolverConfig
 		p.mu.Unlock()
+		// Network Bound changes only where queries go, so it applies at once
+		// without a reload.
+		p.applyNetworkBound(resolverConfig)
 		noCustomConfig := resolverConfig.Ctrld.CustomConfig == ""
 		noExcludeListChanged := true
 		// Internal Domains are regenerated from the API response, so an add, a
@@ -1479,6 +1486,7 @@ func (p *prog) startNetworkMonitorAndJournal() func() {
 	if err := monitorNetworkChangesFn(p); err != nil {
 		mainLog.Load().Error().Err(err).Msg("Failed to start network monitoring")
 	}
+	go p.networkBoundLoop()
 	return p.startNetworkJournal()
 }
 
@@ -1537,6 +1545,10 @@ func (p *prog) logDNSConfigChanges(entries []dnsResolverEntry) {
 			}
 		default:
 		}
+	}
+	if len(entries) > 0 {
+		// A DHCP search domain can be published after the link event.
+		p.reevaluateNetworkBound()
 	}
 	for _, entry := range entries {
 		journal(mainLog.Load().Info()).

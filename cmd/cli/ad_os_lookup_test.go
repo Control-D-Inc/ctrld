@@ -164,6 +164,34 @@ func Test_proxyKeepsAdLookupsOffThePublicResolver(t *testing.T) {
 	}
 }
 
+// Off the network of a Network Bound profile every query goes to the OS
+// resolver without Control D's public fallback (76.76.2.0): an Active
+// Directory name as before, and every other name as well, because the
+// profile is not in effect and nothing may reach Control D.
+func Test_proxyNetworkBoundOffNetworkSkipsThePublicResolver(t *testing.T) {
+	captureDebugMainLog(t)
+	osName := osUpstreamConfig.Name
+	for _, tc := range []struct {
+		name    string
+		qname   string
+		matched bool
+	}{
+		{"AD host, policy matched", "dc01.corp.lab.", true},
+		{"DC locator SRV, policy matched", "_ldap._tcp.dc._msdcs.corp.lab.", true},
+		{"public name, policy matched", "example.com.", true},
+		{"public name, no policy", "example.com.", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, seen := newAdLookupProg(t, false)
+			ufr := &upstreamForResult{matched: tc.matched, networkBound: true, matchedPolicy: networkBoundPolicyName}
+			if res := adLookupQuery(p, tc.qname, ufr); res == nil || res.answer == nil {
+				t.Fatal("the proxy returned no answer")
+			}
+			wantAdLookupResolves(t, *seen, adLookupResolve{osName, true})
+		})
+	}
+}
+
 // The DNS-intercept recovery bypass forwards queries before any rule handling.
 func Test_proxyRecoveryBypassKeepsAdLookupsOffThePublicResolver(t *testing.T) {
 	captureDebugMainLog(t)

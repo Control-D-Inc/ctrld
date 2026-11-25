@@ -100,6 +100,9 @@ type ResolverConfig struct {
 	SplitDNS        []SplitDNS `json:"split_dns"`
 	UID             string     `json:"uid"`
 	DeactivationPin *int64     `json:"deactivation_pin,omitempty"`
+	// NetworkBound is 1 when the endpoint's profile is enforced only on a
+	// network that hands out one of the organization's Internal Domains.
+	NetworkBound int `json:"network_bound"`
 }
 
 // Internal Domain resolution modes. Mode is what the administrator selected;

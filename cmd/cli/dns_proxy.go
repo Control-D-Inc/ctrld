@@ -117,6 +117,9 @@ type upstreamForResult struct {
 	// upstreams. proxy() keeps this query out of the response cache so Client
 	// Connector's health check reaches the OS resolver on every poll.
 	zpaDNSEcho bool
+	// networkBound reports that the endpoint is off the network of a Network
+	// Bound profile, so every query goes to the OS resolver.
+	networkBound bool
 }
 
 // responseCache returns the response cache, or nil when caching is off, with
@@ -591,6 +594,28 @@ func (p *prog) upstreamFor(ctx context.Context, defaultUpstreamNum string, lc *c
 	res = &upstreamForResult{srcAddr: addr.String()}
 
 	defer func() {
+		// Network Bound profile, off the organization network: the profile is
+		// not in effect, so the query goes to the network's own resolvers.
+		// proxy() keeps it off Control D's public fallback (76.76.2.0). This
+		// runs after policy evaluation and leaves `matched` alone, because
+		// serveDNS also reads it as the source authorization of a Restricted
+		// listener.
+		//
+		// Control D's verify domain is ctrld's own check that the Control D
+		// upstream answers, not a lookup of the user's. It keeps going to
+		// Control D: the start self-check resolves it through the listener,
+		// and the OS resolver answers it with no address, so off the network
+		// every `ctrld start` failed its self-check (exit 53) and rolled the
+		// install back.
+		if p.networkBound.bypass() && !ctrld.IsControlDVerifyDomain(domain) {
+			res.upstreams = nil
+			res.matched = matched
+			res.matchedPolicy = networkBoundPolicyName
+			res.matchedNetwork = matchedNetwork
+			res.matchedRule = matchedRule
+			res.networkBound = true
+			return
+		}
 		// Zscaler Private Access: under macOS Intercept Mode, pf routes Client
 		// Connector's health-check query for zpaDNSEchoDomain into ctrld, which
 		// answers it from the Control D upstream. Client Connector never sees the
@@ -886,7 +911,17 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 	// lanHostnameQuery marks a LAN hostname lookup that may take the NetBIOS/mDNS
 	// fallback when the OS resolver answers NXDOMAIN (issue #674).
 	lanHostnameQuery := false
-	if req.ufr.matched {
+	if req.ufr.networkBound {
+		// Off the network of a Network Bound profile nothing goes to Control
+		// D: the OS resolver must not add its public fallback (76.76.2.0),
+		// which a home router that hands out only its own address would
+		// otherwise trigger for every query, in plaintext. The mark also
+		// covers Active Directory names. The LAN classification below still
+		// runs, so PTR and LAN hostname lookups keep their own handling.
+		ctx = ctrld.LanQueryCtx(ctx)
+		ctrld.Log(ctx, mainLog.Load().Debug(), "%s -> %v", req.ufr.matchedPolicy, upstreams)
+	}
+	if req.ufr.matched && !req.ufr.networkBound {
 		ctrld.Log(ctx, mainLog.Load().Debug(), "%s, %s, %s -> %v", req.ufr.matchedPolicy, req.ufr.matchedNetwork, req.ufr.matchedRule, upstreams)
 		// A rule sending an Active Directory name to the OS resolver (the
 		// auto-added AD split rule, or an operator's equivalent) is a LAN
@@ -930,6 +965,8 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 			upstreamConfigs = []*ctrld.UpstreamConfig{osUpstreamConfig}
 			ctx = ctrld.LanQueryCtx(ctx)
 			ctrld.Log(ctx, mainLog.Load().Debug(), "lan hostname lookup, using upstreams: %v", upstreams)
+		case req.ufr.networkBound:
+			// Logged above.
 		default:
 			ctrld.Log(ctx, mainLog.Load().Debug(), "no explicit policy matched, using default routing -> %v", upstreams)
 		}
@@ -2243,7 +2280,14 @@ func (p *prog) monitorNetworkChanges() error {
 		return fmt.Errorf("creating network monitor: %w", err)
 	}
 	mon.RegisterChangeCallback(p.networkChangeCallback(func(delta *networkChangeDelta) {
-		p.handleNetworkChange(delta, mon.IsMajorChangeFrom(delta.Old, delta.New))
+		major := mon.IsMajorChangeFrom(delta.Old, delta.New)
+		p.handleNetworkChange(delta, major)
+		// After the network handling, so a new link's suffixes are in place.
+		if major || delta.TimeJumped {
+			p.networkBoundNetworkChanged()
+		} else {
+			p.reevaluateNetworkBound()
+		}
 	}))
 	if !p.setNetMonitor(mon) {
 		_ = mon.Close()

@@ -28,6 +28,7 @@ const (
 	cdPath            = "/cd"
 	versionTargetPath = "/version_target"
 	ifacePath         = "/iface"
+	networkBoundPath  = "/network_bound"
 	viewLogsPath      = "/log/view"
 	sendLogsPath      = "/log/send"
 	tailLogsPath      = "/log/tail"
@@ -386,6 +387,11 @@ func (p *prog) registerControlServerHandler() {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			http.Error(w, fmt.Sprintf("could not marshal iface data: %v", err), http.StatusInternalServerError)
 			return
+		}
+	}))
+	p.cs.register(networkBoundPath, http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if err := json.NewEncoder(w).Encode(p.networkBound.status()); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
 		}
 	}))
 	p.cs.register(viewLogsPath, http.HandlerFunc(p.handleLogView))

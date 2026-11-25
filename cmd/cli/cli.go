@@ -465,6 +465,7 @@ func run(appCallback *AppCallback, stopCh chan struct{}) {
 			p.mu.Lock()
 			p.rc = pf.rc
 			p.mu.Unlock()
+			p.applyNetworkBound(pf.rc)
 			managedConfigFetched = true
 		}
 	}

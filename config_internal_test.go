@@ -618,3 +618,19 @@ func TestRebootstrapRace(t *testing.T) {
 func ptrBool(b bool) *bool {
 	return &b
 }
+
+func TestIsControlDVerifyDomain(t *testing.T) {
+	for d, want := range map[string]bool{
+		"verify.controld.com":             true,
+		"verify.controld.dev.":            true,
+		"abcdef.verify.controld.com":      true,
+		"controld.com":                    false,
+		"api.controld.com":                false,
+		"verify.controld.com.example.com": false,
+		"notverify.controld.com":          false,
+	} {
+		if got := IsControlDVerifyDomain(d); got != want {
+			t.Errorf("IsControlDVerifyDomain(%q) = %v, want %v", d, got, want)
+		}
+	}
+}

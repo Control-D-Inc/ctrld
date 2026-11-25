@@ -1308,6 +1308,11 @@ func initStatusCmd() *cobra.Command {
 				for _, msg := range r.messages {
 					mainLog.Load().Notice().Msg(msg)
 				}
+				if ready {
+					if msg := networkBoundStatusMessage(runningNetworkBound(s)); msg != "" {
+						mainLog.Load().Notice().Msg(msg)
+					}
+				}
 				os.Exit(r.exitCode)
 			case service.StatusStopped:
 				mainLog.Load().Notice().Msg("Service is stopped")

@@ -99,6 +99,19 @@ var (
 	}
 )
 
+// IsControlDVerifyDomain reports whether domain is Control D's verify domain
+// (verify.controld.com or verify.controld.dev) or a name under it, such as
+// the <resolver id>.verify.controld.com lookup that forces a config refresh.
+func IsControlDVerifyDomain(domain string) bool {
+	domain = dns.Fqdn(domain)
+	for _, verify := range controldVerifiedDomain {
+		if dns.IsSubDomain(dns.Fqdn(verify), domain) {
+			return true
+		}
+	}
+	return false
+}
+
 // SetConfigName set the config name that ctrld will look for.
 // DEPRECATED: use SetConfigNameWithPath instead.
 func SetConfigName(v *viper.Viper, name string) {
