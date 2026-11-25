@@ -1039,6 +1039,74 @@ func initStopCmd() *cobra.Command {
 	return stopCmd
 }
 
+// restartWithBetweenService is a service that runs stop, between and start as
+// one transaction. Only the Merlin service implements it: it holds a
+// cross-process lifecycle lock for the whole restart so that a concurrent
+// service-event hook or a second ctrld command cannot start or stop ctrld
+// half way through.
+type restartWithBetweenService interface {
+	RestartWith(between func() error) error
+}
+
+// cleanupAfterServiceStop undoes router and DNS changes after the service
+// stopped, and waits for the old process to exit where the router needs it.
+func cleanupAfterServiceStop(s service.Service, p *prog) {
+	p.router.Cleanup()
+	// Restore static DNS settings or DHCP, leaving adapter DNS
+	// ctrld did not set alone when the service intercepts.
+	p.resetDNSAfterServiceStop()
+	time.Sleep(time.Second)
+	if !router.WaitProcessExited() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
+	defer cancel()
+	for {
+		if status, _ := s.Status(); status == service.StatusStopped {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			mainLog.Load().Error().Msg("timeout while waiting for service to stop")
+			return
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+// restartService stops the service, runs cleanup and starts it again. It
+// reports whether the start succeeded. A restartWithBetweenService runs all
+// three under its own lifecycle lock.
+func restartService(s service.Service, cleanup func()) bool {
+	if tx, ok := s.(restartWithBetweenService); ok {
+		return doTasks([]task{{func() error {
+			return tx.RestartWith(func() error {
+				cleanup()
+				return nil
+			})
+		}, true, "Restart"}})
+	}
+	if !doTasks([]task{{s.Stop, true, "Stop"}}) {
+		return false
+	}
+	mainLog.Load().Debug().Msg("Running task Cleanup")
+	cleanup()
+	return doTasks([]task{{s.Start, true, "Start"}})
+}
+
+// restartServiceAfterUpgrade is restartService for a replaced binary: the
+// service is started even when stopping it failed, as before.
+func restartServiceAfterUpgrade(s service.Service, cleanup func()) bool {
+	if _, ok := s.(restartWithBetweenService); ok {
+		return restartService(s, cleanup)
+	}
+	if doTasks([]task{{s.Stop, true, "Stop"}}) {
+		mainLog.Load().Debug().Msg("Running task Cleanup")
+		cleanup()
+	}
+	return doTasks([]task{{s.Start, true, "Start"}})
+}
+
 func initRestartCmd() *cobra.Command {
 	restartCmd := &cobra.Command{
 		PreRun: func(cmd *cobra.Command, args []string) {
@@ -1083,50 +1151,7 @@ func initRestartCmd() *cobra.Command {
 			}
 
 			doRestart := func() bool {
-				tasks := []task{
-					{s.Stop, true, "Stop"},
-					{func() error {
-						p.router.Cleanup()
-						// Restore static DNS settings or DHCP, leaving adapter DNS
-						// ctrld did not set alone when the service intercepts.
-						p.resetDNSAfterServiceStop()
-						return nil
-					}, false, "Cleanup"},
-					{func() error {
-						time.Sleep(time.Second * 1)
-						return nil
-					}, false, "Waiting for service to stop"},
-				}
-				if doTasks(tasks) {
-
-					if router.WaitProcessExited() {
-						ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
-						defer cancel()
-
-					loop:
-						for {
-							select {
-							case <-ctx.Done():
-								mainLog.Load().Error().Msg("timeout while waiting for service to stop")
-								break loop
-							default:
-							}
-							time.Sleep(time.Second)
-							if status, _ := s.Status(); status == service.StatusStopped {
-								break
-							}
-						}
-					}
-				} else {
-					return false
-				}
-
-				tasks = []task{
-					{s.Start, true, "Start"},
-				}
-
-				return doTasks(tasks)
-
+				return restartService(s, func() { cleanupAfterServiceStop(s, p) })
 			}
 
 			if doRestart() {
@@ -1757,46 +1782,7 @@ func (t *binarySwitch) install(action string, data []byte) {
 		if !t.svcInstalled {
 			return true
 		}
-		tasks := []task{
-			{s.Stop, true, "Stop"},
-			{func() error {
-				p.router.Cleanup()
-				// Restore static DNS settings or DHCP, leaving adapter DNS
-				// ctrld did not set alone when the service intercepts.
-				p.resetDNSAfterServiceStop()
-				return nil
-			}, false, "Cleanup"},
-			{func() error {
-				time.Sleep(time.Second * 1)
-				return nil
-			}, false, "Waiting for service to stop"},
-		}
-		if doTasks(tasks) {
-
-			if router.WaitProcessExited() {
-				ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
-				defer cancel()
-
-			loop:
-				for {
-					select {
-					case <-ctx.Done():
-						mainLog.Load().Error().Msg("timeout while waiting for service to stop")
-						break loop
-					default:
-					}
-					time.Sleep(time.Second)
-					if status, _ := s.Status(); status == service.StatusStopped {
-						break
-					}
-				}
-			}
-		}
-
-		tasks = []task{
-			{s.Start, true, "Start"},
-		}
-		if doTasks(tasks) {
+		if restartServiceAfterUpgrade(s, func() { cleanupAfterServiceStop(s, p) }) {
 			if dir, err := socketDir(); err == nil {
 				// Only a ready service counts: a build that starts but
 				// never becomes ready must be rolled back.

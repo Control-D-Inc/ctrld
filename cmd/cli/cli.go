@@ -550,6 +550,10 @@ func run(appCallback *AppCallback, stopCh chan struct{}) {
 		os.Exit(0)
 	}
 
+	if err := router.RefreshMerlinStartupScriptFromRunningBinary(); err != nil {
+		mainLog.Load().Warn().Err(err).Msg("could not refresh Merlin startup script")
+	}
+
 	p.onStarted = append(p.onStarted, func() {
 		for _, lc := range p.cfg.Listener {
 			if shouldAllocateLoopbackIP(lc.IP) {
