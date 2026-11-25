@@ -5,10 +5,7 @@ import (
 	"net/netip"
 	"os/exec"
 
-	"tailscale.com/control/controlknobs"
-	"tailscale.com/health"
 	"tailscale.com/util/dnsname"
-	"tailscale.com/util/syspolicy/policyclient"
 
 	"github.com/Control-D-Inc/ctrld/internal/dns"
 	"github.com/Control-D-Inc/ctrld/internal/resolvconffile"
@@ -41,7 +38,7 @@ func setDnsIgnoreUnusableInterface(iface *net.Interface, nameservers []string) e
 
 // set the dns server for the provided network interface
 func setDNS(iface *net.Interface, nameservers []string) error {
-	r, err := dns.NewOSConfigurator(logf, &health.Tracker{}, nil, policyclient.NoPolicyClient{}, &controlknobs.Knobs{}, iface.Name)
+	r, err := newOSConfigurator(logf, iface.Name)
 	if err != nil {
 		mainLog.Load().Error().Err(err).Msg("failed to create DNS OS configurator")
 		return err
@@ -75,7 +72,7 @@ func resetDnsIgnoreUnusableInterface(iface *net.Interface) error {
 }
 
 func resetDNS(iface *net.Interface) error {
-	r, err := dns.NewOSConfigurator(logf, &health.Tracker{}, nil, policyclient.NoPolicyClient{}, &controlknobs.Knobs{}, iface.Name)
+	r, err := newOSConfigurator(logf, iface.Name)
 	if err != nil {
 		mainLog.Load().Error().Err(err).Msg("failed to create DNS OS configurator")
 		return err

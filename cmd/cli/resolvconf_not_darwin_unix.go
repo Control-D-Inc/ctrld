@@ -52,5 +52,17 @@ func shouldWatchResolvconf() bool {
 
 // newLoopbackOSConfigurator creates an OSConfigurator for DNS management using the "lo" interface.
 func newLoopbackOSConfigurator() (dns.OSConfigurator, error) {
-	return dns.NewOSConfigurator(noopLogf, &health.Tracker{}, nil, policyclient.NoPolicyClient{}, &controlknobs.Knobs{}, "lo")
+	return newOSConfigurator(noopLogf, "lo")
+}
+
+// dnsHealthTracker is the health tracker given to the DNS OS configurators.
+// It must stay nil: every *health.Tracker method returns early on a nil
+// receiver, but a zero-value &health.Tracker{} has a nil eventbus publisher
+// in tailscale.com v1.104, so its SetUnhealthy panics. The resolv.conf
+// trample watcher calls SetUnhealthy, which crashed the ctrld service.
+var dnsHealthTracker *health.Tracker
+
+// newOSConfigurator creates an OSConfigurator for DNS management on the given interface.
+func newOSConfigurator(logf func(format string, args ...any), ifName string) (dns.OSConfigurator, error) {
+	return dns.NewOSConfigurator(logf, dnsHealthTracker, nil, policyclient.NoPolicyClient{}, &controlknobs.Knobs{}, ifName)
 }
