@@ -500,6 +500,8 @@ Human-readable name of the upstream.
 ### timeout
 Timeout in milliseconds before request failsover to the next upstream (if defined). 
 
+When a query to a DoH, DoH3, DoQ or DoT upstream reaches this timeout, ctrld opens new connections to the upstream for the next queries. The other queries already sent on the old connections are not cancelled: each still gets its answer, or fails at its own timeout. The old connections are closed after one more `timeout` (5 seconds when `timeout` is `0`). A network change or sleep still closes the old connections at once.
+
 Value `0` means no timeout.
 
  - Type: number

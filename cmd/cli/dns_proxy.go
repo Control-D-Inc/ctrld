@@ -1102,10 +1102,12 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 		p.upstreamMonitorNow().increaseFailureCount(upstream)
 
 		if err != nil {
-			// For timeout error (i.e: context deadline exceed), force re-bootstrapping.
+			// For timeout error (i.e: context deadline exceed), re-bootstrap.
+			// One slow answer does not mean the connection is broken, so the
+			// other queries already on it are left to finish.
 			var e net.Error
 			if errors.As(err, &e) && e.Timeout() {
-				upstreamConfig.ReBootstrap()
+				upstreamConfig.ReBootstrapAfterTimeout()
 			}
 			// For network error, turn ipv6 off if enabled.
 			if ctrld.HasIPv6() && (errUrlNetworkError(err) || errNetworkError(err)) {

@@ -303,8 +303,17 @@ type UpstreamConfig struct {
 	// Use IsDiscoverable instead.
 	Discoverable *bool `mapstructure:"discoverable" toml:"discoverable"`
 
-	g                  singleflight.Group
-	rebootstrap        atomic.Int64
+	g           singleflight.Group
+	rebootstrap atomic.Int64
+	// rebootstrapHard is set when a pending re-bootstrap must retire the old
+	// transports at once, cancelling their active requests. A re-bootstrap
+	// requested only by ReBootstrapAfterTimeout leaves it unset, and the old
+	// transports then drain (see drainTransports).
+	rebootstrapHard atomic.Bool
+	// drainMu guards draining: transports replaced after a query timeout that
+	// still finish the requests already on them.
+	drainMu            sync.Mutex
+	draining           []*drainingTransports
 	bootstrapIPs       []string
 	bootstrapIPs4      []string
 	bootstrapIPs6      []string
@@ -625,13 +634,38 @@ func (uc *UpstreamConfig) refreshIncompleteBootstrap() {
 	ProxyLogger.Load().Debug().Msgf("refreshed bootstrap IPs for %q: %v", uc.Domain, ips)
 }
 
-// ReBootstrap re-setup the bootstrap IP and the transport.
+// ReBootstrap re-setup the bootstrap IP and the transport. The next query
+// builds the new transports and retires the old ones, cancelling the requests
+// still active on them. Use it when the old connections are known or likely to
+// be dead (network change, sleep, upstream down).
 func (uc *UpstreamConfig) ReBootstrap() {
 	switch uc.Type {
 	case ResolverTypeDOH, ResolverTypeDOH3, ResolverTypeDOQ, ResolverTypeDOT:
 	default:
 		return
 	}
+	// Set before the singleflight call: a concurrent ReBootstrapAfterTimeout
+	// can share this call's flight, and the hard request must not be lost.
+	uc.rebootstrapHard.Store(true)
+	uc.requestReBootstrap()
+}
+
+// ReBootstrapAfterTimeout is ReBootstrap for a single query that hit its own
+// timeout. One slow answer does not mean the connection is broken, so the old
+// transports are not closed at once: they finish the requests already on them,
+// and are retired when those requests have had their full timeout (see
+// drainTransports). New queries use the new transports. A hard ReBootstrap
+// pending or requested at the same time wins.
+func (uc *UpstreamConfig) ReBootstrapAfterTimeout() {
+	switch uc.Type {
+	case ResolverTypeDOH, ResolverTypeDOH3, ResolverTypeDOQ, ResolverTypeDOT:
+	default:
+		return
+	}
+	uc.requestReBootstrap()
+}
+
+func (uc *UpstreamConfig) requestReBootstrap() {
 	_, _, _ = uc.g.Do("ReBootstrap", func() (any, error) {
 		if uc.rebootstrap.CompareAndSwap(rebootstrapNotStarted, rebootstrapStarted) {
 			ProxyLogger.Load().Debug().Msgf("re-bootstrapping upstream ip for %v", uc)
@@ -656,6 +690,7 @@ func (uc *UpstreamConfig) ForceReBootstrap() {
 	uc.SetupTransport()
 	// Clear any pending lazy re-bootstrap flag so ensureSetupTransport()
 	// doesn't redundantly recreate the transport we just built.
+	uc.rebootstrapHard.Store(false)
 	uc.rebootstrap.Store(rebootstrapNotStarted)
 }
 
@@ -666,23 +701,38 @@ func (uc *UpstreamConfig) CloseTransports() {
 	uc.retireTransports()
 }
 
-// retireTransports permanently closes DoT pools and HTTP/3 transports before
-// their owner discards them. Like closeTransports, it does not acquire an
-// upstream lock: callers that serialize slot access must keep that serialization
-// across retirement and replacement.
-func (uc *UpstreamConfig) retireTransports() {
-	uc.closeTransports()
-	for _, p := range []*dotConnPool{uc.dotClientPool, uc.dotClientPool4, uc.dotClientPool6} {
-		if p != nil {
-			p.Close()
-		}
+// upstreamTransports is one generation of an upstream's transports.
+type upstreamTransports struct {
+	transport, transport4, transport6                         *http.Transport
+	http3RoundTripper, http3RoundTripper4, http3RoundTripper6 http.RoundTripper
+	doqConnPool, doqConnPool4, doqConnPool6                   *doqConnPool
+	dotClientPool, dotClientPool4, dotClientPool6             *dotConnPool
+}
+
+// currentTransports returns the transports in the upstream's slots.
+func (uc *UpstreamConfig) currentTransports() *upstreamTransports {
+	return &upstreamTransports{
+		transport: uc.transport, transport4: uc.transport4, transport6: uc.transport6,
+		http3RoundTripper: uc.http3RoundTripper, http3RoundTripper4: uc.http3RoundTripper4, http3RoundTripper6: uc.http3RoundTripper6,
+		doqConnPool: uc.doqConnPool, doqConnPool4: uc.doqConnPool4, doqConnPool6: uc.doqConnPool6,
+		dotClientPool: uc.dotClientPool, dotClientPool4: uc.dotClientPool4, dotClientPool6: uc.dotClientPool6,
 	}
-	// Unlike CloseIdleConnections, Close also cancels pending dials and active
-	// HTTP/3 requests, and prevents late requests from reviving the transport.
-	for _, rt := range []http.RoundTripper{uc.http3RoundTripper, uc.http3RoundTripper4, uc.http3RoundTripper6} {
-		if c, ok := rt.(interface{ Close() error }); ok {
-			_ = c.Close()
-		}
+}
+
+// retireTransports permanently closes DoT pools and HTTP/3 transports before
+// their owner discards them, including transports still draining after a query
+// timeout. Like closeTransports, it does not acquire an upstream lock: callers
+// that serialize slot access must keep that serialization across retirement
+// and replacement.
+func (uc *UpstreamConfig) retireTransports() {
+	uc.currentTransports().retire()
+	uc.drainMu.Lock()
+	draining := uc.draining
+	uc.draining = nil
+	uc.drainMu.Unlock()
+	for _, d := range draining {
+		d.timer.Stop()
+		d.ts.retire()
 	}
 }
 
@@ -690,43 +740,121 @@ func (uc *UpstreamConfig) retireTransports() {
 // It does not retire DoT pools or HTTP/3 transports: active work may continue
 // and the resources remain usable. Use retireTransports before replacing them.
 func (uc *UpstreamConfig) closeTransports() {
-	if t := uc.transport; t != nil {
-		t.CloseIdleConnections()
+	uc.currentTransports().closeIdle()
+}
+
+// retire permanently closes the transports, cancelling their active DoT and
+// HTTP/3 requests.
+func (ts *upstreamTransports) retire() {
+	ts.closeIdle()
+	for _, p := range []*dotConnPool{ts.dotClientPool, ts.dotClientPool4, ts.dotClientPool6} {
+		if p != nil {
+			p.Close()
+		}
 	}
-	if t := uc.transport4; t != nil {
-		t.CloseIdleConnections()
+	// Unlike CloseIdleConnections, Close also cancels pending dials and active
+	// HTTP/3 requests, and prevents late requests from reviving the transport.
+	for _, rt := range []http.RoundTripper{ts.http3RoundTripper, ts.http3RoundTripper4, ts.http3RoundTripper6} {
+		if c, ok := rt.(interface{ Close() error }); ok {
+			_ = c.Close()
+		}
 	}
-	if t := uc.transport6; t != nil {
-		t.CloseIdleConnections()
+}
+
+// closeIdle closes the idle connections of the transports.
+func (ts *upstreamTransports) closeIdle() {
+	for _, t := range []*http.Transport{ts.transport, ts.transport4, ts.transport6} {
+		if t != nil {
+			t.CloseIdleConnections()
+		}
 	}
-	if p := uc.doqConnPool; p != nil {
-		p.CloseIdleConnections()
+	for _, p := range []*doqConnPool{ts.doqConnPool, ts.doqConnPool4, ts.doqConnPool6} {
+		if p != nil {
+			p.CloseIdleConnections()
+		}
 	}
-	if p := uc.doqConnPool4; p != nil {
-		p.CloseIdleConnections()
-	}
-	if p := uc.doqConnPool6; p != nil {
-		p.CloseIdleConnections()
-	}
-	if p := uc.dotClientPool; p != nil {
-		p.CloseIdleConnections()
-	}
-	if p := uc.dotClientPool4; p != nil {
-		p.CloseIdleConnections()
-	}
-	if p := uc.dotClientPool6; p != nil {
-		p.CloseIdleConnections()
+	for _, p := range []*dotConnPool{ts.dotClientPool, ts.dotClientPool4, ts.dotClientPool6} {
+		if p != nil {
+			p.CloseIdleConnections()
+		}
 	}
 	// http3RoundTripper is stored as http.RoundTripper but the concrete type
 	// (*http3.Transport) exposes CloseIdleConnections via this interface.
 	type idleCloser interface {
 		CloseIdleConnections()
 	}
-	for _, rt := range []http.RoundTripper{uc.http3RoundTripper, uc.http3RoundTripper4, uc.http3RoundTripper6} {
+	for _, rt := range []http.RoundTripper{ts.http3RoundTripper, ts.http3RoundTripper4, ts.http3RoundTripper6} {
 		if c, ok := rt.(idleCloser); ok {
 			c.CloseIdleConnections()
 		}
 	}
+}
+
+// defaultTransportDrainTime is how long replaced transports keep serving the
+// requests already on them when the upstream has no timeout.
+var defaultTransportDrainTime = 5 * time.Second
+
+// transportDrainTime is how long transports replaced after a query timeout
+// keep serving the requests already on them. A query's own deadline is the
+// upstream timeout, so when it has passed every request started before the
+// replacement has finished or failed on its own.
+func (uc *UpstreamConfig) transportDrainTime() time.Duration {
+	if uc.Timeout > 0 {
+		return time.Duration(uc.Timeout) * time.Millisecond
+	}
+	return defaultTransportDrainTime
+}
+
+// maxDrainingTransports bounds the replaced transports that drain at the same
+// time. Under sustained loss every query can time out and replace the
+// transports; past this bound the oldest are retired at once, so the number of
+// open transports does not grow with the query rate.
+const maxDrainingTransports = 2
+
+// drainingTransports is a replaced generation of transports that still finishes
+// the requests already on it.
+type drainingTransports struct {
+	ts    *upstreamTransports
+	timer *time.Timer
+}
+
+// drainTransports retires replaced transports after transportDrainTime instead
+// of at once, so the requests already on a healthy connection are not cancelled
+// because another query on it was slow. No new query uses them: the slots
+// already hold their replacements.
+func (uc *UpstreamConfig) drainTransports(ts *upstreamTransports) {
+	d := &drainingTransports{ts: ts}
+	uc.drainMu.Lock()
+	var evicted []*drainingTransports
+	if n := len(uc.draining) - maxDrainingTransports + 1; n > 0 {
+		evicted = append(evicted, uc.draining[:n]...)
+		uc.draining = append(uc.draining[:0:0], uc.draining[n:]...)
+	}
+	uc.draining = append(uc.draining, d)
+	d.timer = time.AfterFunc(uc.transportDrainTime(), func() {
+		if uc.removeDraining(d) {
+			d.ts.retire()
+		}
+	})
+	uc.drainMu.Unlock()
+	for _, e := range evicted {
+		e.timer.Stop()
+		e.ts.retire()
+	}
+}
+
+// removeDraining removes d from the draining transports, and reports whether it
+// was there. When it was not, retireTransports or a newer drain retired it.
+func (uc *UpstreamConfig) removeDraining(d *drainingTransports) bool {
+	uc.drainMu.Lock()
+	defer uc.drainMu.Unlock()
+	for i, x := range uc.draining {
+		if x == d {
+			uc.draining = append(uc.draining[:i:i], uc.draining[i+1:]...)
+			return true
+		}
+	}
+	return false
 }
 
 // SetupTransport initializes the network transport used to connect to upstream servers.
@@ -742,7 +870,19 @@ func (uc *UpstreamConfig) SetupTransport() {
 	// cleanup would leave active queries and late work owning orphaned resources.
 	// DoH and DoQ retain their existing cleanup semantics.
 	uc.retireTransports()
+	uc.buildTransports()
+}
 
+// replaceTransportsDraining replaces the transports like SetupTransport, but
+// lets the old ones finish the requests already on them (see drainTransports).
+func (uc *UpstreamConfig) replaceTransportsDraining() {
+	old := uc.currentTransports()
+	uc.buildTransports()
+	uc.drainTransports(old)
+}
+
+// buildTransports creates new transports in the upstream's slots.
+func (uc *UpstreamConfig) buildTransports() {
 	ips := uc.bootstrapIPs
 	switch uc.IPStack {
 	case IpStackV4:
@@ -791,8 +931,23 @@ func (uc *UpstreamConfig) ensureSetupTransport() {
 	})
 	if uc.rebootstrap.CompareAndSwap(rebootstrapStarted, rebootstrapInProgress) {
 		uc.refreshIncompleteBootstrap()
-		uc.SetupTransport()
-		uc.rebootstrap.Store(rebootstrapNotStarted)
+		if uc.rebootstrapHard.Swap(false) {
+			uc.SetupTransport()
+		} else {
+			uc.replaceTransportsDraining()
+		}
+		uc.endReBootstrap()
+	}
+}
+
+// endReBootstrap ends a rebuild. A hard ReBootstrap that ran during the rebuild
+// found it in progress and could not start another one; its flag is still set.
+// Start it now, so the next query retires the transports at once instead of
+// the flag waiting for an unrelated query timeout.
+func (uc *UpstreamConfig) endReBootstrap() {
+	uc.rebootstrap.Store(rebootstrapNotStarted)
+	if uc.rebootstrapHard.Load() {
+		uc.rebootstrap.CompareAndSwap(rebootstrapNotStarted, rebootstrapStarted)
 	}
 }
 
