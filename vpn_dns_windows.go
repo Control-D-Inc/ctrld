@@ -4,9 +4,12 @@ package ctrld
 
 import (
 	"context"
+	"net"
+	"net/netip"
 	"strings"
 	"syscall"
 
+	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
 
@@ -113,12 +116,13 @@ func DiscoverVPNDNS(ctx context.Context) []VPNDNSConfig {
 				InterfaceName: aa.FriendlyName(),
 				Servers:       servers,
 				Domains:       domains,
+				Addresses:     adapterSourceAddrs(aa),
 			}
 
 			vpnConfigs = append(vpnConfigs, config)
 
-			Log(ctx, logger.Debug(), "Found VPN DNS config - Interface: %s, Servers: %v, Domains: %v",
-				config.InterfaceName, config.Servers, config.Domains)
+			Log(ctx, logger.Debug(), "Found VPN DNS config - Interface: %s, Servers: %v, Domains: %v, Addresses: %v",
+				config.InterfaceName, config.Servers, config.Domains, config.Addresses)
 		} else {
 			Log(ctx, logger.Debug(), "Skipping %s - no DNS servers found",
 				aa.FriendlyName())
@@ -127,4 +131,20 @@ func DiscoverVPNDNS(ctx context.Context) []VPNDNSConfig {
 
 	Log(ctx, logger.Debug(), "VPN DNS discovery completed: found %d VPN interfaces", len(vpnConfigs))
 	return vpnConfigs
+}
+
+// adapterSourceAddrs returns the adapter's addresses that a query to one of its
+// DNS servers can leave from. Tentative and duplicate addresses are skipped:
+// Windows refuses to send from them.
+func adapterSourceAddrs(aa *winipcfg.IPAdapterAddresses) []netip.Addr {
+	var ips []net.IP
+	for a := aa.FirstUnicastAddress; a != nil; a = a.Next {
+		if a.DadState != windows.IpDadStatePreferred {
+			continue
+		}
+		if ip := a.Address.IP(); ip != nil {
+			ips = append(ips, ip)
+		}
+	}
+	return vpnDNSSourceAddrs(ips)
 }

@@ -78,6 +78,14 @@ type vpnDNSManager struct {
 	repeats repeatLogger
 	// Called when VPN DNS server list changes, to update intercept exemptions.
 	onServersChanged vpnDNSExemptFunc
+	// publishSources publishes which VPN adapter lists each server, the
+	// process-wide table that queries bind their source from
+	// (ctrld.SetVPNDNSSources). Nil publishes nothing, as in tests that build a
+	// manager directly.
+	publishSources func([]ctrld.VPNDNSConfig)
+	// closed is set by Close under mu. A closed manager no longer publishes,
+	// so a refresh that finishes after Close cannot restore its table.
+	closed bool
 }
 
 // vpnDNSRefreshKey names the repeat counter of the refresh summary.
@@ -92,6 +100,15 @@ func newVPNDNSManager(exemptFunc vpnDNSExemptFunc) *vpnDNSManager {
 		discoverVPNDNS:          ctrld.DiscoverVPNDNS,
 		discoverTailscaleRoutes: discoverTailscaleRoutesFn,
 		onServersChanged:        exemptFunc,
+		publishSources:          ctrld.SetVPNDNSSources,
+	}
+}
+
+// publishSourcesLocked publishes configs as the server to adapter table unless
+// the manager is closed. m.mu must be held.
+func (m *vpnDNSManager) publishSourcesLocked(configs []ctrld.VPNDNSConfig) {
+	if !m.closed && m.publishSources != nil {
+		m.publishSources(configs)
 	}
 }
 
@@ -187,6 +204,7 @@ func (m *vpnDNSManager) refreshOnce(guardAgainstNoNameservers bool) {
 	// an unguarded/second empty discovery clears stale state below.
 	m.retainedAfterEmptyDiscovery = false
 	m.configs = configs
+	m.publishSourcesLocked(configs)
 
 	// Build domain -> DNS servers mapping
 	for _, config := range configs {
@@ -303,6 +321,7 @@ func (m *vpnDNSManager) RefreshRoutesOnly() (routes, domainlessServers, exemptio
 
 	m.retainedAfterEmptyDiscovery = false
 	m.configs = configs
+	m.publishSourcesLocked(configs)
 	m.routes, _ = buildVPNDNSRoutes(configs)
 
 	var domainless []string

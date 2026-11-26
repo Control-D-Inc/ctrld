@@ -317,10 +317,18 @@ func (m *vpnDNSManager) tailscaleRoutesFor(configs []ctrld.VPNDNSConfig) []tails
 	return routes
 }
 
-// Close stops background work of the manager. It is safe on a nil manager.
+// Close stops background work of the manager and clears the server to adapter
+// table it published, so queries stop binding to VPN adapters once intercept
+// is torn down or the manager is replaced. It is safe on a nil manager.
 func (m *vpnDNSManager) Close() {
 	if m == nil {
 		return
 	}
 	m.tailscale.close()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.closed && m.publishSources != nil {
+		m.publishSources(nil)
+	}
+	m.closed = true
 }

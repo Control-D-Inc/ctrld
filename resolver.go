@@ -428,6 +428,9 @@ type osResolver struct {
 	// routeSource reports the source the kernel picks for a server. nil uses
 	// routeSelectedSource.
 	routeSource func(string) net.IP
+	// vpnSource reports the VPN adapter source for a server, if any. nil uses
+	// vpnDNSSourceFor.
+	vpnSource func(string) (net.IP, string)
 	// unboundSources maps a server to the stored source whose bound sends got
 	// no usable result while a route-selected send was answered. That server
 	// is then queried route-selected until the stored source changes.
@@ -789,6 +792,10 @@ func (o *osResolver) resolve(ctx context.Context, msg *dns.Msg) (*dns.Msg, error
 	if routeSource == nil {
 		routeSource = routeSelectedSource
 	}
+	vpnSource := o.vpnSource
+	if vpnSource == nil {
+		vpnSource = func(server string) (net.IP, string) { return vpnDNSSourceFor(server, routeSource) }
+	}
 	wg.Add(numServers)
 	go func() {
 		wg.Wait()
@@ -806,8 +813,13 @@ func (o *osResolver) resolve(ctx context.Context, msg *dns.Msg) (*dns.Msg, error
 				}
 				defer release()
 
-				localOSResolverIP := localIPForServer(server)
-				answer, err := o.exchangeOSServer(ctx, msg, server, localOSResolverIP, routeSource, exchange)
+				var answer *dns.Msg
+				var err error
+				if vpnIP, iface := vpnSource(server); vpnIP != nil {
+					answer, err = exchangeFromVPNAdapter(ctx, msg.Copy(), server, vpnIP, iface, exchange)
+				} else {
+					answer, err = o.exchangeOSServer(ctx, msg, server, localIPForServer(server), routeSource, exchange)
+				}
 				ch <- &osResolverResult{answer: answer, err: err, server: server, lan: isLan}
 			}(server)
 		}
@@ -953,6 +965,11 @@ func (o *osResolver) removeCache(key string) {
 
 type legacyResolver struct {
 	uc *UpstreamConfig
+	// Test seams; nil uses the network. sourceFor returns the VPN adapter
+	// source for an endpoint and the adapter's name.
+	exchange    dnsExchangeFunc
+	sourceFor   func(string) (net.IP, string)
+	routeSource func(string) net.IP
 }
 
 func (r *legacyResolver) Resolve(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
@@ -960,26 +977,86 @@ func (r *legacyResolver) Resolve(ctx context.Context, msg *dns.Msg) (*dns.Msg, e
 		return nil, err
 	}
 
-	// See comment in (*dotResolver).resolve method.
-	dialer := newDialer(net.JoinHostPort(controldPublicDns, "53"))
 	dnsTyp := uint16(0)
 	if msg != nil && len(msg.Question) > 0 {
 		dnsTyp = msg.Question[0].Qtype
 	}
 	_, udpNet := r.uc.netForDNSType(dnsTyp)
-	dnsClient := &dns.Client{
-		Net:    udpNet,
-		Dialer: dialer,
-	}
 	endpoint := r.uc.Endpoint
 	if r.uc.BootstrapIP != "" {
-		dnsClient.Net = "udp"
+		udpNet = "udp"
 		_, port, _ := net.SplitHostPort(endpoint)
 		endpoint = net.JoinHostPort(r.uc.BootstrapIP, port)
 	}
 
-	answer, _, err := exchangeTracked(ctx, dnsClient, msg, endpoint, SelfQueryKindLegacy, r.uc.UID())
+	exchange := r.exchange
+	if exchange == nil {
+		exchange = func(ctx context.Context, msg *dns.Msg, server string, localIP net.IP) (*dns.Msg, time.Duration, error) {
+			// See comment in (*dotResolver).resolve method.
+			dialer := newDialer(net.JoinHostPort(controldPublicDns, "53"))
+			if localIP != nil {
+				dialer.LocalAddr = &net.UDPAddr{IP: localIP}
+			}
+			dnsClient := &dns.Client{
+				Net:    udpNet,
+				Dialer: dialer,
+			}
+			return exchangeTracked(ctx, dnsClient, msg, server, SelfQueryKindLegacy, r.uc.UID())
+		}
+	}
+	sourceFor := r.sourceFor
+	if sourceFor == nil {
+		routeSource := r.routeSource
+		if routeSource == nil {
+			routeSource = routeSelectedSource
+		}
+		sourceFor = func(server string) (net.IP, string) { return vpnDNSSourceFor(server, routeSource) }
+	}
+
+	if localIP, iface := sourceFor(endpoint); localIP != nil {
+		return exchangeFromVPNAdapter(ctx, msg, endpoint, localIP, iface, exchange)
+	}
+	answer, _, err := exchange(ctx, msg, endpoint, nil)
 	return answer, err
+}
+
+// exchangeFromVPNAdapter sends a query to a VPN DNS server from the address of
+// the adapter that lists it, as the Windows DNS Client does, with all of the
+// caller's time.
+//
+// Like the DNS Client, it does not try another path when the server does not
+// reply. Behind an IPsec tunnel the physical path never reaches the server: it
+// answers REFUSED, or a router's NXDOMAIN, within a millisecond, so an answer
+// from there would be a wrong one. A no-reply is reported as it is, and the
+// caller tries its next server or fails closed.
+//
+// Only a send that cannot leave from the address at all (the address is gone,
+// or no route leaves from it) is sent again from the route-selected source, as
+// it was before the source was bound.
+//
+// The server can be an Internal Domain resolver, whose address is kept off any
+// line above debug level.
+func exchangeFromVPNAdapter(ctx context.Context, msg *dns.Msg, server string, localIP net.IP, iface string, exchange dnsExchangeFunc) (*dns.Msg, error) {
+	logger := ProxyLogger.Load()
+	Log(ctx, logger.Debug(), "VPN DNS server %s on %s: sending from %s", server, iface, localIP)
+	answer, _, err := exchange(ctx, msg, server, localIP)
+	if answer != nil || ctx.Err() != nil || !cannotSendFrom(err) {
+		return answer, err
+	}
+	Log(ctx, logger.Debug().Err(err), "VPN DNS server %s: cannot send from %s; sending from the route-selected source", server, localIP)
+	answer, _, err = exchange(ctx, msg, server, nil)
+	return answer, err
+}
+
+// cannotSendFrom reports a send that failed before leaving the host because of
+// its bound source: the host no longer has the address, or no route leaves
+// from it.
+func cannotSendFrom(err error) bool {
+	if preSendUnreachable(err) {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial" && ctrldnet.IsAddrNotAvailable(err)
 }
 
 type dummyResolver struct{}

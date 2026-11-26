@@ -562,6 +562,60 @@ func Test_osResolver_RouteSelectedFailureRestoresBoundSource(t *testing.T) {
 	}
 }
 
+// #671: the OS resolver reaches a VPN DNS server (a domain controller on a
+// domain-joined machine) from the VPN adapter's address. A no-reply is not
+// retried from the route-selected source, which behind an IPsec tunnel only
+// answers REFUSED; a send that cannot leave from the adapter address is.
+func Test_osResolver_VPNAdapterSource(t *testing.T) {
+	const server = "172.16.0.200:53"
+	tunnel := net.ParseIP("10.99.101.11")
+	cannotSend := &net.OpError{Op: "write", Net: "udp", Err: &os.SyscallError{Syscall: "write", Err: syscall.ENETUNREACH}}
+	tests := []struct {
+		name      string
+		boundErr  error
+		wantSends []net.IP
+	}{
+		{"answered", nil, []net.IP{tunnel}},
+		{"no reply is final", readTimeoutErr(), []net.IP{tunnel}},
+		{"cannot send retries route-selected", cannotSend, []net.IP{tunnel, nil}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resolver := newResolverWithNameserver([]string{server})
+			resolver.vpnSource = func(string) (net.IP, string) { return tunnel, "Ethernet 3" }
+			resolver.localIP = func(string) net.IP { return net.ParseIP("192.168.3.171") }
+			resolver.routeSource = func(string) net.IP { return net.ParseIP("192.168.3.171") }
+			var sends []net.IP
+			resolver.exchangeDNS = func(_ context.Context, msg *dns.Msg, _ string, localIP net.IP) (*dns.Msg, time.Duration, error) {
+				sends = append(sends, append(net.IP(nil), localIP...))
+				if localIP != nil && tt.boundErr != nil {
+					return nil, 0, tt.boundErr
+				}
+				answer := new(dns.Msg)
+				answer.SetRcode(msg, dns.RcodeRefused)
+				if localIP != nil {
+					answer.SetRcode(msg, dns.RcodeSuccess)
+				}
+				return answer, time.Millisecond, nil
+			}
+			msg := new(dns.Msg)
+			msg.SetQuestion("dc.corp.example.", dns.TypeA)
+			_, _ = resolver.resolve(context.Background(), msg)
+			if len(sends) != len(tt.wantSends) {
+				t.Fatalf("sends: got %v, want %v", sends, tt.wantSends)
+			}
+			for i := range sends {
+				if (sends[i] == nil) != (tt.wantSends[i] == nil) || !sends[i].Equal(tt.wantSends[i]) {
+					t.Fatalf("sends: got %v, want %v", sends, tt.wantSends)
+				}
+			}
+			if _, ok := resolver.unboundSources.Load(server); ok {
+				t.Fatal("VPN adapter sends must not use the stored-source preference")
+			}
+		})
+	}
+}
+
 // ctrld's synthetic public fallback keeps its bound source on no reply too.
 func Test_osResolver_NoReplyDoesNotRetrySyntheticControlDFallback(t *testing.T) {
 	resolver := newResolverWithNameserver([]string{controldPublicDnsWithPort})

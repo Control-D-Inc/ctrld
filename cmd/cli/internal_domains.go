@@ -534,7 +534,7 @@ func internalDomainFailureReason(err error) string {
 		return "self_loop"
 	case errors.Is(err, syscall.ECONNREFUSED):
 		return "refused"
-	case errors.Is(err, syscall.EADDRNOTAVAIL):
+	case ctrldnet.IsAddrNotAvailable(err):
 		return "source_unavailable"
 	case ctrldnet.IsUnreachable(err):
 		return "unreachable"

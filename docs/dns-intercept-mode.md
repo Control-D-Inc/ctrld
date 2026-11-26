@@ -213,6 +213,20 @@ ctrld does the fallback itself, only where Windows would have:
 
 In Interface DNS mode Windows does its own fallback, so ctrld does not. On macOS, mDNSResponder resolves `.local` names before DNS, so no fallback is needed there.
 
+#### Source Address for VPN DNS Servers
+
+The Windows DNS Client sends a query from the adapter that lists the DNS server. A route lookup can pick a different source: with an IPsec tunnel that carries traffic by source address rather than by route (FortiClient IPsec, for example), the route to the corporate resolver leaves from the physical address and the tunnel never carries the query.
+
+So in Intercept mode, a query from ctrld to a server that a VPN adapter lists leaves from that adapter's address when the route would not. This covers VPN DNS, Internal Domain resolvers at the same address, and the OS resolver.
+
+- **Which servers:** only servers listed on an adapter that VPN DNS discovery finds (non-physical, up, with a routable address). LAN DNS on the physical adapter and public resolvers keep the route-selected source.
+- **Route already right:** when the route leaves from an adapter that lists the server, nothing is bound. Route-based VPNs (WireGuard, Tailscale, SSL VPNs) are unchanged.
+- **Address:** the adapter's first preferred address of the server's family. If the adapter has none, the route-selected source is used.
+- **No other path after the send leaves:** like the Windows DNS Client, ctrld does not resend from another path when the server doesn't reply. Behind an IPsec tunnel the physical path never reaches the server; it answers REFUSED, or a router's NXDOMAIN, within a millisecond. A no-reply is reported as it is, so ctrld tries the next VPN DNS server or fails closed.
+- **Fallback:** only when the send can't leave from the adapter's address at all (the address is no longer on the host, or no route leaves from it) is the query sent again from the route-selected source, as before the source was bound.
+- **Refresh:** the adapter addresses are read with VPN DNS discovery, on every network change.
+- **Log line** (debug): `VPN DNS server <server> on <adapter>: sending from <address>`.
+
 #### Known Caveats
 
 - **`nslookup` bypasses NRPT**: `nslookup.exe` uses its own DNS resolver implementation and does NOT go through the Windows DNS Client service, so it ignores NRPT rules entirely. Use `Resolve-DnsName` (PowerShell) or `ping` to verify DNS resolution through NRPT. This is a well-known Windows behavior, not a ctrld bug.
