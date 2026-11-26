@@ -1000,15 +1000,33 @@ func (uc *UpstreamConfig) newDOHTransport(addrs []string) *http.Transport {
 	dialerTimeout := time.Duration(dialerTimeoutMs) * time.Millisecond
 	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		_, port, _ := net.SplitHostPort(addr)
+		pd := &ctrldnet.ParallelDialer{}
+		pd.Timeout = dialerTimeout
+		pd.KeepAlive = dialerTimeout
 		if uc.BootstrapIP != "" {
 			dialer := net.Dialer{Timeout: dialerTimeout, KeepAlive: dialerTimeout}
 			addr := net.JoinHostPort(uc.BootstrapIP, port)
 			Log(ctx, ProxyLogger.Load().Debug(), "sending doh request to: %s", addr)
-			return dialer.DialContext(ctx, network, addr)
+			conn, err := dialer.DialContext(ctx, network, addr)
+			if err == nil {
+				return conn, nil
+			}
+			// A pinned bootstrap IP of one family cannot be reached on a
+			// network that has only the other one, such as 76.76.2.22 on an
+			// IPv6-only network without CLAT (#752). Once the direct-IP
+			// fallback has fired, try the other Control D direct IPs too.
+			direct := uc.directFallbackIPsExcept(uc.BootstrapIP)
+			if len(direct) == 0 {
+				return nil, err
+			}
+			Log(ctx, ProxyLogger.Load().Debug().Err(err), "bootstrap IP failed, dialing direct IPs %v", direct)
+			conn, directErr := pd.DialContext(ctx, network, joinHostPorts(direct, port), ProxyLogger.Load())
+			if directErr != nil {
+				return nil, errors.Join(err, directErr)
+			}
+			Log(ctx, ProxyLogger.Load().Debug(), "sending doh request to: %s", conn.RemoteAddr())
+			return conn, nil
 		}
-		pd := &ctrldnet.ParallelDialer{}
-		pd.Timeout = dialerTimeout
-		pd.KeepAlive = dialerTimeout
 		conn, err := pd.DialContext(ctx, network, joinHostPorts(addrs, port), ProxyLogger.Load())
 		if err != nil {
 			direct := uc.directFallbackIPs()
@@ -1250,6 +1268,19 @@ func (uc *UpstreamConfig) directFallbackIPs() []string {
 		return ips6
 	}
 	return append(ips4, ips6...)
+}
+
+// directFallbackIPsExcept is directFallbackIPs without ip, for an upstream
+// whose pinned bootstrap IP has already failed.
+func (uc *UpstreamConfig) directFallbackIPsExcept(ip string) []string {
+	direct := uc.directFallbackIPs()
+	out := direct[:0:0]
+	for _, d := range direct {
+		if d != ip {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 // joinHostPorts returns ips joined with port.

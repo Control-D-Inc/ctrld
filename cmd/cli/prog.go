@@ -2689,6 +2689,66 @@ func errUrlNetworkError(err error) bool {
 	return false
 }
 
+// errIPv6NetworkError reports whether err records a network error on a
+// connection to an IPv6 address. A joined fallback error is searched in full,
+// so an IPv6 failure counts even when an IPv4 attempt failed first.
+func errIPv6NetworkError(err error) bool {
+	return anyError(err, func(e error) bool {
+		opErr, ok := e.(*net.OpError)
+		return ok && isIPv6Addr(opErr.Addr) && errNetworkError(opErr)
+	})
+}
+
+// anyError reports whether f is true for err or any error that it wraps.
+func anyError(err error, f func(error) bool) bool {
+	if err == nil {
+		return false
+	}
+	if f(err) {
+		return true
+	}
+	switch e := err.(type) {
+	case interface{ Unwrap() []error }:
+		for _, inner := range e.Unwrap() {
+			if anyError(inner, f) {
+				return true
+			}
+		}
+	case interface{ Unwrap() error }:
+		return anyError(e.Unwrap(), f)
+	}
+	return false
+}
+
+// isIPv6Addr reports whether addr is an IPv6 address that is not an
+// IPv4-mapped one.
+func isIPv6Addr(addr net.Addr) bool {
+	var ip net.IP
+	switch a := addr.(type) {
+	case *net.TCPAddr:
+		if a != nil {
+			ip = a.IP
+		}
+	case *net.UDPAddr:
+		if a != nil {
+			ip = a.IP
+		}
+	case *net.IPAddr:
+		if a != nil {
+			ip = a.IP
+		}
+	case nil:
+		return false
+	default:
+		host, _, err := net.SplitHostPort(a.String())
+		if err != nil {
+			host = a.String()
+		}
+		ip = net.ParseIP(host)
+	}
+	return ip != nil && ip.To4() == nil
+}
+
 // attemptErrors returns the per-attempt errors recorded in err, in the order they were
 // tried. A composed fallback error wraps one per attempt; anything else is a single
 // attempt.

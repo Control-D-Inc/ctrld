@@ -318,6 +318,95 @@ func TestFallbackToDirectIPIsABackup(t *testing.T) {
 	})
 }
 
+// A pinned bootstrap IP of one family is unreachable on a network that has
+// only the other family, such as 76.76.2.22 on an IPv6-only network without
+// CLAT (#752). After the direct-IP fallback fires, DoH and DoH3 dial the other
+// direct IPs instead of retrying the pinned IP forever.
+func TestPinnedBootstrapIPFallsBackToDirectIPs(t *testing.T) {
+	t.Run("doh", func(t *testing.T) {
+		port := listenLocal(t, "::1", "0")
+		useDirectIPs(t, "127.0.0.1", "::1")
+		uc := newBootstrapTestUpstream(ResolverTypeDOH, "https://dns.controld.com/abcdef", IpStackSplit)
+		uc.BootstrapIP = "127.0.0.1" // nothing listens on this port there
+		transport := uc.newDOHTransport(nil)
+		t.Cleanup(transport.CloseIdleConnections)
+
+		if _, err := dialDOH(t, transport, port); err == nil {
+			t.Fatal("dialed past the pinned IP before the fallback fired")
+		}
+		if !uc.FallbackToDirectIP() {
+			t.Fatal("FallbackToDirectIP did not fire for a Control D upstream")
+		}
+		if got, err := dialDOH(t, transport, port); err != nil || got != "::1" {
+			t.Fatalf("dialed %q (err %v), want the IPv6 direct IP ::1", got, err)
+		}
+		if got := uc.directFallbackIPsExcept(uc.BootstrapIP); !slices.Equal(got, []string{"::1"}) {
+			t.Fatalf("direct IPs after the pinned IP = %v, want [::1]", got)
+		}
+	})
+
+	t.Run("doh keeps the pinned IP while it works", func(t *testing.T) {
+		port := listenLocal(t, "127.0.0.1", "0")
+		listenLocal(t, "::1", port)
+		useDirectIPs(t, "127.0.0.1", "::1")
+		uc := newBootstrapTestUpstream(ResolverTypeDOH, "https://dns.controld.com/abcdef", IpStackSplit)
+		uc.BootstrapIP = "127.0.0.1"
+		transport := uc.newDOHTransport(nil)
+		t.Cleanup(transport.CloseIdleConnections)
+		uc.FallbackToDirectIP()
+		if got, err := dialDOH(t, transport, port); err != nil || got != "127.0.0.1" {
+			t.Fatalf("dialed %q (err %v), want the pinned IP 127.0.0.1", got, err)
+		}
+	})
+
+	t.Run("doh3", func(t *testing.T) {
+		cert := generateTestCertificate(t)
+		ln, err := quic.ListenAddr("[::1]:0", &tls.Config{
+			Certificates: []tls.Certificate{cert.tlsCert},
+			NextProtos:   []string{http3.NextProtoH3},
+			MinVersion:   tls.VersionTLS13,
+		}, nil)
+		if err != nil {
+			t.Skipf("cannot listen on ::1: %v", err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		go func() {
+			for {
+				if _, err := ln.Accept(context.Background()); err != nil {
+					return
+				}
+			}
+		}()
+		port := strconv.Itoa(ln.Addr().(*net.UDPAddr).Port)
+		useDirectIPs(t, "127.0.0.1", "::1")
+		uc := newBootstrapTestUpstream(ResolverTypeDOH3, "https://dns.controld.com/abcdef", IpStackSplit)
+		uc.BootstrapIP = "127.0.0.1"
+		rt := uc.newDOH3Transport(nil).(*http3.Transport)
+		t.Cleanup(func() { _ = rt.Close() })
+
+		pool := x509.NewCertPool()
+		pool.AddCert(cert.cert)
+		tlsCfg := &tls.Config{RootCAs: pool, ServerName: "localhost", NextProtos: []string{http3.NextProtoH3}, MinVersion: tls.VersionTLS13}
+		qcfg := &quic.Config{HandshakeIdleTimeout: 500 * time.Millisecond}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		addr := net.JoinHostPort("dns.controld.com", port)
+
+		if _, err := rt.Dial(ctx, addr, tlsCfg, qcfg); err == nil {
+			t.Fatal("dialed past the pinned IP before the fallback fired")
+		}
+		uc.FallbackToDirectIP()
+		conn, err := rt.Dial(ctx, addr, tlsCfg, qcfg)
+		if err != nil {
+			t.Fatalf("doh3 dial after the fallback: %v", err)
+		}
+		defer conn.CloseWithError(0, "")
+		if host, _, _ := net.SplitHostPort(conn.RemoteAddr().String()); host != "::1" {
+			t.Fatalf("doh3 dialed %q, want the IPv6 direct IP ::1", host)
+		}
+	})
+}
+
 // DoT verifies the server as the upstream domain on every dial path, including
 // the empty-address path that dials the endpoint: tls.Client fails every
 // handshake without ServerName, and verification must stay on.

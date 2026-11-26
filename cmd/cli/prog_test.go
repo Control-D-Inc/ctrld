@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/url"
 	"os/exec"
@@ -21,6 +22,38 @@ func TestErrNetworkErrorTreatsNoRouteAsNetworkError(t *testing.T) {
 	err := &net.OpError{Op: "dial", Net: "tcp", Err: syscall.EHOSTUNREACH}
 	assert.True(t, errNetworkError(err))
 	assert.True(t, errUrlNetworkError(&url.Error{Op: "Get", URL: "https://dns.controld.com", Err: err}))
+}
+
+// Only a failed IPv6 dial turns IPv6 off. On an IPv6-only network the IPv4
+// bootstrap IP is unreachable, and treating that as an IPv6 failure switched
+// off the only family that works (#752).
+func TestErrIPv6NetworkError(t *testing.T) {
+	v4 := &net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.ParseIP("76.76.2.22"), Port: 443}, Err: syscall.ENETUNREACH}
+	v6 := &net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.ParseIP("2606:1a40::22"), Port: 443}, Err: syscall.ENETUNREACH}
+	mapped := &net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.ParseIP("::ffff:76.76.2.22"), Port: 443}, Err: syscall.ENETUNREACH}
+	noAddr := &net.OpError{Op: "dial", Net: "tcp", Err: syscall.EHOSTUNREACH}
+	wrap := func(err error) error {
+		return &url.Error{Op: "Get", URL: "https://dns.controld.com", Err: err}
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"IPv4 dial", wrap(v4), false},
+		{"IPv4-mapped dial", wrap(mapped), false},
+		{"no address", wrap(noAddr), false},
+		{"IPv6 dial", wrap(v6), true},
+		{"IPv4 then IPv6 in a joined fallback error", wrap(errors.Join(v4, v6)), true},
+		{"IPv6 refused is not unreachable but still a network error", wrap(&net.OpError{Op: "dial", Net: "tcp", Addr: v6.Addr, Err: syscall.ECONNREFUSED}), true},
+		{"nil", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := errIPv6NetworkError(tc.err); got != tc.want {
+				t.Fatalf("errIPv6NetworkError() = %v, want %v", got, tc.want)
+			}
+		})
+	}
 }
 
 func TestSleepWithContext(t *testing.T) {

@@ -34,11 +34,24 @@ func (uc *UpstreamConfig) newDOH3Transport(addrs []string) http.RoundTripper {
 				return nil, err
 			}
 			conn, err := quic.DialEarly(ctx, udpConn, remoteAddr, tlsCfg, cfg)
-			if err != nil {
-				udpConn.Close()
+			if err == nil {
+				closeUDPConnWhenDone(conn, udpConn)
+				return conn, nil
+			}
+			udpConn.Close()
+			// As for DoH: the pinned IP may be of a family this network
+			// does not have (#752).
+			direct := uc.directFallbackIPsExcept(uc.BootstrapIP)
+			if len(direct) == 0 {
 				return nil, err
 			}
-			closeUDPConnWhenDone(conn, udpConn)
+			ProxyLogger.Load().Debug().Err(err).Msgf("bootstrap IP failed, dialing direct IPs %v", direct)
+			pd := &quicParallelDialer{}
+			conn, directErr := pd.Dial(ctx, joinHostPorts(direct, port), tlsCfg, cfg)
+			if directErr != nil {
+				return nil, errors.Join(err, directErr)
+			}
+			ProxyLogger.Load().Debug().Msgf("sending doh3 request to: %s", conn.RemoteAddr())
 			return conn, nil
 		}
 		pd := &quicParallelDialer{}

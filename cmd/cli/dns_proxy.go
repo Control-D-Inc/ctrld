@@ -1178,8 +1178,10 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 			if errors.As(err, &e) && e.Timeout() {
 				upstreamConfig.ReBootstrapAfterTimeout()
 			}
-			// For network error, turn ipv6 off if enabled.
-			if ctrld.HasIPv6() && (errUrlNetworkError(err) || errNetworkError(err)) {
+			// Turn IPv6 off only when an IPv6 dial failed. An IPv4 failure
+			// says nothing about IPv6, and on an IPv6-only network it would
+			// switch off the only family that works (#752, #642).
+			if ctrld.HasIPv6() && errIPv6NetworkError(err) {
 				ctrld.DisableIPv6()
 			}
 		}
