@@ -91,7 +91,7 @@ func TestDoH3TimeoutReBootstrapKeepsInFlightSiblings(t *testing.T) {
 		sibling <- err
 	}()
 	retirementWait(t, siblingIn, "sibling DoH3 query")
-	old := uc.http3RoundTripper
+	old := uc.currentTransports().http3RoundTripper
 
 	// The slow query on the same connection hits its deadline.
 	slowCtx, slowCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
@@ -105,7 +105,7 @@ func TestDoH3TimeoutReBootstrapKeepsInFlightSiblings(t *testing.T) {
 	// What the proxy does for a timeout, then the next query rebuilds.
 	uc.ReBootstrapAfterTimeout()
 	replacementAnswer(t, r.Resolve)
-	if uc.http3RoundTripper == old {
+	if uc.currentTransports().http3RoundTripper == old {
 		t.Fatal("HTTP/3 transport was not replaced after the timeout")
 	}
 
@@ -188,7 +188,7 @@ func TestDoH3HardReBootstrapCancelsInFlight(t *testing.T) {
 func TestDoTTimeoutReBootstrapKeepsInFlight(t *testing.T) {
 	uc, entered, release, _ := replacementDOTServer(t)
 	uc.Timeout = 1000
-	old := uc.dotClientPool
+	old := uc.currentTransports().dotClientPool
 	r := &dotResolver{uc: uc}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -198,7 +198,7 @@ func TestDoTTimeoutReBootstrapKeepsInFlight(t *testing.T) {
 
 	uc.ReBootstrapAfterTimeout()
 	replacementAnswer(t, r.Resolve)
-	if uc.dotClientPool == old {
+	if uc.currentTransports().dotClientPool == old {
 		t.Fatal("DoT pool was not replaced after the timeout")
 	}
 	release()
@@ -230,7 +230,7 @@ func TestTimeoutReBootstrapDrainingIsBounded(t *testing.T) {
 	replacementAnswer(t, r.Resolve)
 	var replaced []http.RoundTripper
 	for range maxDrainingTransports + 3 {
-		replaced = append(replaced, uc.http3RoundTripper)
+		replaced = append(replaced, uc.currentTransports().http3RoundTripper)
 		uc.ReBootstrapAfterTimeout()
 		replacementAnswer(t, r.Resolve)
 	}
@@ -306,13 +306,13 @@ func TestHardReBootstrapDuringTimeoutRebuildIsKept(t *testing.T) {
 	}
 
 	// A later timeout drains again rather than doing a leftover hard rebuild.
-	current := uc.http3RoundTripper
+	current := uc.currentTransports().http3RoundTripper
 	uc.ReBootstrapAfterTimeout()
 	replacementAnswer(t, r.Resolve)
 	uc.drainMu.Lock()
 	n = len(uc.draining)
 	uc.drainMu.Unlock()
-	if n != 1 || uc.http3RoundTripper == current {
+	if n != 1 || uc.currentTransports().http3RoundTripper == current {
 		t.Fatalf("later timeout did not drain the replaced transport: draining=%d", n)
 	}
 }

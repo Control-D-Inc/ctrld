@@ -80,16 +80,22 @@ func (uc *UpstreamConfig) newDOH3Transport(addrs []string) http.RoundTripper {
 
 func (uc *UpstreamConfig) doh3Transport(dnsType uint16) http.RoundTripper {
 	uc.ensureSetupTransport()
+	uc.transportMu.RLock()
+	defer uc.transportMu.RUnlock()
 	return transportByIpStack(uc.IPStack, dnsType, uc.http3RoundTripper, uc.http3RoundTripper4, uc.http3RoundTripper6)
 }
 
 func (uc *UpstreamConfig) doqTransport(dnsType uint16) *doqConnPool {
 	uc.ensureSetupTransport()
+	uc.transportMu.RLock()
+	defer uc.transportMu.RUnlock()
 	return transportByIpStack(uc.IPStack, dnsType, uc.doqConnPool, uc.doqConnPool4, uc.doqConnPool6)
 }
 
 func (uc *UpstreamConfig) dotTransport(dnsType uint16) *dotConnPool {
 	uc.ensureSetupTransport()
+	uc.transportMu.RLock()
+	defer uc.transportMu.RUnlock()
 	return transportByIpStack(uc.IPStack, dnsType, uc.dotClientPool, uc.dotClientPool4, uc.dotClientPool6)
 }
 

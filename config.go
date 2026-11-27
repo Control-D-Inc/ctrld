@@ -327,11 +327,14 @@ type UpstreamConfig struct {
 	rebootstrapHard atomic.Bool
 	// drainMu guards draining: transports replaced after a query timeout that
 	// still finish the requests already on them.
-	drainMu            sync.Mutex
-	draining           []*drainingTransports
-	bootstrapIPs       []string
-	bootstrapIPs4      []string
-	bootstrapIPs6      []string
+	drainMu       sync.Mutex
+	draining      []*drainingTransports
+	bootstrapIPs  []string
+	bootstrapIPs4 []string
+	bootstrapIPs6 []string
+	// transportMu guards the transport slots below. A query reads them while
+	// another query that runs a re-bootstrap replaces them.
+	transportMu        sync.RWMutex
 	transport          *http.Transport
 	transportOnce      sync.Once
 	transport4         *http.Transport
@@ -726,6 +729,8 @@ type upstreamTransports struct {
 
 // currentTransports returns the transports in the upstream's slots.
 func (uc *UpstreamConfig) currentTransports() *upstreamTransports {
+	uc.transportMu.RLock()
+	defer uc.transportMu.RUnlock()
 	return &upstreamTransports{
 		transport: uc.transport, transport4: uc.transport4, transport6: uc.transport6,
 		http3RoundTripper: uc.http3RoundTripper, http3RoundTripper4: uc.http3RoundTripper4, http3RoundTripper6: uc.http3RoundTripper6,
@@ -906,10 +911,12 @@ func (uc *UpstreamConfig) buildTransports() {
 		ips = uc.bootstrapIPs6
 	}
 
-	uc.transport = uc.newDOHTransport(ips)
-	uc.http3RoundTripper = uc.newDOH3Transport(ips)
-	uc.doqConnPool = uc.newDOQConnPool(ips)
-	uc.dotClientPool = uc.newDOTClientPool(ips)
+	ts := &upstreamTransports{
+		transport:         uc.newDOHTransport(ips),
+		http3RoundTripper: uc.newDOH3Transport(ips),
+		doqConnPool:       uc.newDOQConnPool(ips),
+		dotClientPool:     uc.newDOTClientPool(ips),
+	}
 	if uc.IPStack == IpStackSplit {
 		// Split picks the transport by query type, not a hard family limit:
 		// while a family is missing, its queries borrow the other family's
@@ -922,22 +929,29 @@ func (uc *UpstreamConfig) buildTransports() {
 		if len(ips6) == 0 {
 			ips6 = ips4
 		}
-		uc.transport4 = uc.newDOHTransport(ips4)
-		uc.http3RoundTripper4 = uc.newDOH3Transport(ips4)
-		uc.doqConnPool4 = uc.newDOQConnPool(ips4)
-		uc.dotClientPool4 = uc.newDOTClientPool(ips4)
+		ts.transport4 = uc.newDOHTransport(ips4)
+		ts.http3RoundTripper4 = uc.newDOH3Transport(ips4)
+		ts.doqConnPool4 = uc.newDOQConnPool(ips4)
+		ts.dotClientPool4 = uc.newDOTClientPool(ips4)
 		if HasIPv6() {
-			uc.transport6 = uc.newDOHTransport(ips6)
-			uc.http3RoundTripper6 = uc.newDOH3Transport(ips6)
-			uc.doqConnPool6 = uc.newDOQConnPool(ips6)
-			uc.dotClientPool6 = uc.newDOTClientPool(ips6)
+			ts.transport6 = uc.newDOHTransport(ips6)
+			ts.http3RoundTripper6 = uc.newDOH3Transport(ips6)
+			ts.doqConnPool6 = uc.newDOQConnPool(ips6)
+			ts.dotClientPool6 = uc.newDOTClientPool(ips6)
 		} else {
-			uc.transport6 = uc.transport4
-			uc.http3RoundTripper6 = uc.http3RoundTripper4
-			uc.doqConnPool6 = uc.doqConnPool4
-			uc.dotClientPool6 = uc.dotClientPool4
+			ts.transport6 = ts.transport4
+			ts.http3RoundTripper6 = ts.http3RoundTripper4
+			ts.doqConnPool6 = ts.doqConnPool4
+			ts.dotClientPool6 = ts.dotClientPool4
 		}
 	}
+	uc.transportMu.Lock()
+	uc.transport, uc.http3RoundTripper, uc.doqConnPool, uc.dotClientPool = ts.transport, ts.http3RoundTripper, ts.doqConnPool, ts.dotClientPool
+	if uc.IPStack == IpStackSplit {
+		uc.transport4, uc.http3RoundTripper4, uc.doqConnPool4, uc.dotClientPool4 = ts.transport4, ts.http3RoundTripper4, ts.doqConnPool4, ts.dotClientPool4
+		uc.transport6, uc.http3RoundTripper6, uc.doqConnPool6, uc.dotClientPool6 = ts.transport6, ts.http3RoundTripper6, ts.doqConnPool6, ts.dotClientPool6
+	}
+	uc.transportMu.Unlock()
 }
 
 func (uc *UpstreamConfig) ensureSetupTransport() {
@@ -1152,6 +1166,8 @@ func (uc *UpstreamConfig) isNextDNS() bool {
 
 func (uc *UpstreamConfig) dohTransport(dnsType uint16) http.RoundTripper {
 	uc.ensureSetupTransport()
+	uc.transportMu.RLock()
+	defer uc.transportMu.RUnlock()
 	return transportByIpStack(uc.IPStack, dnsType, uc.transport, uc.transport4, uc.transport6)
 }
 
