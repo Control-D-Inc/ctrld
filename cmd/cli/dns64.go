@@ -45,6 +45,11 @@ const (
 	dns64WellKnownName = "ipv4only.arpa."
 	// dns64DiscoverTimeout bounds one background discovery attempt.
 	dns64DiscoverTimeout = 5 * time.Second
+	// dns64DiscoverRetryInterval is how soon a discovery whose query failed
+	// runs again. Right after a network change the OS resolver can still hold
+	// the previous network's nameservers, so the first query fails while the
+	// new network's resolver would answer a few seconds later.
+	dns64DiscoverRetryInterval = 5 * time.Second
 )
 
 // rfc7050WellKnown are the IPv4 addresses embedded in ipv4only.arpa AAAA
@@ -412,17 +417,63 @@ func dns64RouteStateChanged(delta *networkChangeDelta) bool {
 	return false
 }
 
-// dns64RoutePrefixes returns the addresses that identify the network of the
+// dns64RoutePrefixes returns the subnets that identify the network of the
 // default route. Without a default-route interface (on Windows, an IPv6-only
-// network has no IPv4 default route), the addresses of all interfaces are
-// used, so a move between two IPv6-only networks still counts as a change.
+// network has no IPv4 default route), the subnets of all interfaces are used,
+// so a move between two IPv6-only networks still counts as a change.
+//
+// Subnets, not addresses: a new temporary IPv6 address (RFC 8981) or a
+// changed host address in the same subnet is the same network, and resetting
+// there would drop a working NAT64 prefix until discovery runs again. Windows
+// reports a temporary address as a /128, so a host prefix that lies inside
+// another listed subnet is dropped too.
+// Link-local subnets (fe80::/10, 169.254.0.0/16) exist on every network, and
+// Windows adds 169.254.x.x when DHCPv4 gets no answer on an IPv6-only network,
+// so they do not identify a network either.
 func dns64RoutePrefixes(state *netmon.State) []netip.Prefix {
+	var addrs []netip.Prefix
 	if state.DefaultRouteInterface != "" {
-		return state.InterfaceIPs[state.DefaultRouteInterface]
+		addrs = state.InterfaceIPs[state.DefaultRouteInterface]
+	} else {
+		for _, ifacePrefixes := range state.InterfaceIPs {
+			addrs = append(addrs, ifacePrefixes...)
+		}
 	}
-	var prefixes []netip.Prefix
-	for _, ifacePrefixes := range state.InterfaceIPs {
-		prefixes = append(prefixes, ifacePrefixes...)
+	var subnets, hosts []netip.Prefix
+	for _, a := range addrs {
+		addr := a.Addr().Unmap()
+		if addr.IsLinkLocalUnicast() {
+			continue
+		}
+		subnet := netip.PrefixFrom(addr, a.Bits()).Masked()
+		if subnet.IsSingleIP() {
+			hosts = append(hosts, subnet)
+		} else {
+			subnets = append(subnets, subnet)
+		}
+	}
+	seen := make(map[netip.Prefix]struct{}, len(subnets)+len(hosts))
+	prefixes := make([]netip.Prefix, 0, len(subnets)+len(hosts))
+	add := func(p netip.Prefix) {
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			prefixes = append(prefixes, p)
+		}
+	}
+	for _, s := range subnets {
+		add(s)
+	}
+	for _, h := range hosts {
+		covered := false
+		for _, s := range subnets {
+			if s.Contains(h.Addr()) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			add(h)
+		}
 	}
 	return prefixes
 }
@@ -456,10 +507,33 @@ func (p *prog) storeDiscoveredNAT64Prefix(generation uint64, prefix netip.Prefix
 	return true
 }
 
+// dns64DiscoverResolveFn sends the discovery query through the OS resolver. A
+// test replaces it.
+var dns64DiscoverResolveFn = func(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
+	resolver, err := ctrld.NewResolver(osUpstreamConfig)
+	if err != nil {
+		return nil, fmt.Errorf("could not create OS resolver: %w", err)
+	}
+	return resolver.Resolve(ctx, msg)
+}
+
+// retryNAT64Discovery makes the next dns64Active call after
+// dns64DiscoverRetryInterval re-evaluate the network and discover again,
+// instead of waiting out the full dns64RecheckInterval.
+func (p *prog) retryNAT64Discovery(generation uint64) {
+	p.dns64.mu.Lock()
+	defer p.dns64.mu.Unlock()
+	if p.dns64.generation != generation {
+		return
+	}
+	p.dns64.checkedAt = time.Now().Add(dns64DiscoverRetryInterval - dns64RecheckInterval)
+}
+
 // discoverNAT64Prefix resolves ipv4only.arpa AAAA through the OS-discovered
 // resolvers (the network's own DNS64 resolver) and stores the derived
-// prefix. Runs in the background; failures leave synthesis inactive until
-// the next recheck window.
+// prefix. Runs in the background. A failed query is retried after
+// dns64DiscoverRetryInterval; an answer without a prefix leaves synthesis
+// inactive until the next recheck window.
 func (p *prog) discoverNAT64Prefix(generation uint64) {
 	defer func() {
 		p.dns64.mu.Lock()
@@ -473,14 +547,10 @@ func (p *prog) discoverNAT64Prefix(generation uint64) {
 
 	msg := new(dns.Msg)
 	msg.SetQuestion(dns64WellKnownName, dns.TypeAAAA)
-	resolver, err := ctrld.NewResolver(osUpstreamConfig)
-	if err != nil {
-		mainLog.Load().Debug().Err(err).Msg("dns64: could not create OS resolver for NAT64 discovery")
-		return
-	}
-	answer, err := resolver.Resolve(ctx, msg)
+	answer, err := dns64DiscoverResolveFn(ctx, msg)
 	if err != nil {
 		mainLog.Load().Debug().Err(err).Msg("dns64: NAT64 prefix discovery query failed")
+		p.retryNAT64Discovery(generation)
 		return
 	}
 	prefix, ok := nat64PrefixFromAnswer(answer)
