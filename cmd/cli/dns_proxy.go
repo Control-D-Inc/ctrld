@@ -878,8 +878,13 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 	// reconnect: an answer cached while ZPA was disconnected would otherwise
 	// outlive InitializeOsResolver() and keep Private Access disabled until the
 	// entry's TTL (or Service.CacheTTLOverride) expired.
-	cacheable := cache != nil && req.msg.Question[0].Qtype != dns.TypePTR && !req.ufr.zpaDNSEcho
-	if req.ufr.zpaDNSEcho {
+	//
+	// Nor must the NAT64 prefix discovery lookup: its answer belongs to the
+	// network the host is on, and a cached one would outlive a move to another
+	// network.
+	nat64Discovery := isNAT64DiscoveryQuery(req.msg)
+	cacheable := cache != nil && req.msg.Question[0].Qtype != dns.TypePTR && !req.ufr.zpaDNSEcho && !nat64Discovery
+	if req.ufr.zpaDNSEcho || nat64Discovery {
 		serveStaleCache = false
 	}
 
@@ -921,7 +926,16 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 		ctx = ctrld.LanQueryCtx(ctx)
 		ctrld.Log(ctx, mainLog.Load().Debug(), "%s -> %v", req.ufr.matchedPolicy, upstreams)
 	}
-	if req.ufr.matched && !req.ufr.networkBound {
+	if nat64Discovery {
+		// The host learns the NAT64 prefix from the network's DNS64 resolver
+		// (RFC 7050), and Control D does not synthesize. Answered by Control
+		// D, the lookup returns no address and macOS does not start its CLAT
+		// on an IPv6-only network.
+		upstreams = []string{upstreamOS}
+		upstreamConfigs = []*ctrld.UpstreamConfig{osUpstreamConfig}
+		ctx = ctrld.LanQueryCtx(ctx)
+		ctrld.Log(ctx, mainLog.Load().Debug(), "NAT64 prefix discovery lookup, using upstreams: %v", upstreams)
+	} else if req.ufr.matched && !req.ufr.networkBound {
 		ctrld.Log(ctx, mainLog.Load().Debug(), "%s, %s, %s -> %v", req.ufr.matchedPolicy, req.ufr.matchedNetwork, req.ufr.matchedRule, upstreams)
 		// A rule sending an Active Directory name to the OS resolver (the
 		// auto-added AD split rule, or an operator's equivalent) is a LAN
