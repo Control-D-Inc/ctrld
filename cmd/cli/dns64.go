@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"sync"
@@ -65,10 +67,33 @@ type dns64State struct {
 	prefix      netip.Prefix // discovered NAT64 prefix (/96)
 	discovering bool
 	generation  uint64
+	// classErrLogged reports that the log already holds a failed network
+	// class read for this network. A network change clears it.
+	classErrLogged bool
 }
 
 // dns64NetworkClassFn is a seam for tests.
 var dns64NetworkClassFn = currentDNS64NetworkClass
+
+// Seams for the reads of currentDNS64NetworkClass.
+var (
+	// dns64DefaultRouteInterfaceFn returns the default-route interface that
+	// netmon reports. On Windows, netmon reports the IPv4 default route only.
+	dns64DefaultRouteInterfaceFn = netmon.DefaultRouteInterface
+	// dns64IPv6DefaultRouteInterfaceFn returns the interface of the IPv6
+	// default route on a platform where netmon reports IPv4 only, else "".
+	dns64IPv6DefaultRouteInterfaceFn = ipv6DefaultRouteInterface
+	dns64InterfaceAddrsFn            = interfaceAddrsByName
+	dns64AllInterfaceAddrsFn         = net.InterfaceAddrs
+)
+
+func interfaceAddrsByName(name string) ([]net.Addr, error) {
+	iface, err := net.InterfaceByName(name)
+	if err != nil {
+		return nil, err
+	}
+	return iface.Addrs()
+}
 
 func addrFromNetAddr(a net.Addr) (netip.Addr, bool) {
 	var ip net.IP
@@ -114,20 +139,37 @@ func dns64NetworkClass(defaultRouteAddrs, allAddrs []net.Addr) (hasUsableIPv4, h
 	return hasUsableIPv4, hasCLAT
 }
 
+// dns64DefaultRouteInterface returns the interface that carries the default
+// route. On an IPv6-only network there is no IPv4 default route, and on
+// Windows netmon then reports no interface, so the IPv6 default route is used.
+func dns64DefaultRouteInterface() (string, error) {
+	name, err := dns64DefaultRouteInterfaceFn()
+	if err != nil {
+		return "", err
+	}
+	if name != "" {
+		return name, nil
+	}
+	name, err = dns64IPv6DefaultRouteInterfaceFn()
+	if err != nil {
+		return "", fmt.Errorf("no IPv4 default route, and the IPv6 default route could not be read: %w", err)
+	}
+	if name == "" {
+		return "", errors.New("no IPv4 or IPv6 default route interface")
+	}
+	return name, nil
+}
+
 func currentDNS64NetworkClass() (hasUsableIPv4, hasCLAT bool, err error) {
-	defaultRouteInterface, err := netmon.DefaultRouteInterface()
+	defaultRouteInterface, err := dns64DefaultRouteInterface()
 	if err != nil {
 		return false, false, err
 	}
-	iface, err := net.InterfaceByName(defaultRouteInterface)
+	defaultRouteAddrs, err := dns64InterfaceAddrsFn(defaultRouteInterface)
 	if err != nil {
-		return false, false, err
+		return false, false, fmt.Errorf("read the addresses of default-route interface %q: %w", defaultRouteInterface, err)
 	}
-	defaultRouteAddrs, err := iface.Addrs()
-	if err != nil {
-		return false, false, err
-	}
-	allAddrs, err := net.InterfaceAddrs()
+	allAddrs, err := dns64AllInterfaceAddrsFn()
 	if err != nil {
 		return false, false, err
 	}
@@ -264,14 +306,22 @@ func (p *prog) dns64Active() bool {
 
 	hasV4, hasCLAT, err := dns64NetworkClassFn()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if generation != s.generation {
-		return s.active
+		active := s.active
+		s.mu.Unlock()
+		return active
 	}
 	if err != nil {
 		s.active = false
+		logErr := !s.classErrLogged
+		s.classErrLogged = true
+		s.mu.Unlock()
+		if logErr {
+			journal(mainLog.Load().Warn()).Err(err).Msg("dns64: could not read the network class; AAAA synthesis stays off on this network")
+		}
 		return false
 	}
+	defer s.mu.Unlock()
 	if hasV4 || hasCLAT {
 		// Dual-stack or 464XLAT: the OS/CLAT handles IPv4 reachability;
 		// synthesis would be unnecessary (and on CLAT networks, harmful —
@@ -330,6 +380,7 @@ func (p *prog) resetDNS64State() {
 	p.dns64.active = false
 	p.dns64.prefix = netip.Prefix{}
 	p.dns64.discovering = false
+	p.dns64.classErrLogged = false
 	p.dns64.mu.Unlock()
 }
 
@@ -344,9 +395,8 @@ func dns64RouteStateChanged(delta *networkChangeDelta) bool {
 	if dns64StateHasCLAT(delta.Old) != dns64StateHasCLAT(delta.New) {
 		return true
 	}
-	iface := delta.New.DefaultRouteInterface
-	oldPrefixes := delta.Old.InterfaceIPs[iface]
-	newPrefixes := delta.New.InterfaceIPs[iface]
+	oldPrefixes := dns64RoutePrefixes(delta.Old)
+	newPrefixes := dns64RoutePrefixes(delta.New)
 	if len(oldPrefixes) != len(newPrefixes) {
 		return true
 	}
@@ -360,6 +410,21 @@ func dns64RouteStateChanged(delta *networkChangeDelta) bool {
 		}
 	}
 	return false
+}
+
+// dns64RoutePrefixes returns the addresses that identify the network of the
+// default route. Without a default-route interface (on Windows, an IPv6-only
+// network has no IPv4 default route), the addresses of all interfaces are
+// used, so a move between two IPv6-only networks still counts as a change.
+func dns64RoutePrefixes(state *netmon.State) []netip.Prefix {
+	if state.DefaultRouteInterface != "" {
+		return state.InterfaceIPs[state.DefaultRouteInterface]
+	}
+	var prefixes []netip.Prefix
+	for _, ifacePrefixes := range state.InterfaceIPs {
+		prefixes = append(prefixes, ifacePrefixes...)
+	}
+	return prefixes
 }
 
 func dns64StateHasCLAT(state *netmon.State) bool {
