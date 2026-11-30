@@ -1714,20 +1714,18 @@ func runUpgrade(action string, req upgradeRequest) {
 	case resp.StatusCode != http.StatusOK:
 		mainLog.Load().Fatal().Msgf("could not download binary: %s", http.StatusText(resp.StatusCode))
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDownloadBinarySize+1))
+	staged, err := stageNewBinary(t.bin, resp.Body)
 	if err != nil {
 		mainLog.Load().Fatal().Err(err).Msg("failed to download binary")
 	}
-	if len(data) > maxDownloadBinarySize {
-		mainLog.Load().Fatal().Msgf("downloaded binary is larger than %d bytes", maxDownloadBinarySize)
-	}
 	if req.version != "" {
-		if _, err := verifyDownloadedVersion(data, t.bin, req.version); err != nil {
+		if _, err := verifyDownloadedVersion(staged, req.version); err != nil {
+			removeStagedBinary(staged)
 			mainLog.Load().Fatal().Err(err).Msg("downloaded binary is not the requested version, nothing was changed")
 		}
 	}
 	warnVersionTargetOverride(req, runningVersionTarget)
-	t.install(action, data)
+	t.install(action)
 }
 
 // binarySwitch replaces the installed ctrld binary and restarts the service
@@ -1770,12 +1768,12 @@ func newBinarySwitch() *binarySwitch {
 	return &binarySwitch{bin: bin, oldBin: bin + oldBinSuffix, p: p, s: s, svcInstalled: svcInstalled}
 }
 
-// install makes data the installed binary and restarts the service on it.
-// action names the change in log messages.
-func (t *binarySwitch) install(action string, data []byte) {
+// install makes the binary stageNewBinary wrote the installed binary, and
+// restarts the service on it. action names the change in log messages.
+func (t *binarySwitch) install(action string) {
 	fromVer := curVersion()
 	mainLog.Load().Debug().Msg("Updating current binary")
-	if err := selfupdate.Apply(bytes.NewReader(data), selfupdate.Options{TargetPath: t.bin, OldSavePath: t.oldBin}); err != nil {
+	if err := commitStagedBinary(t.bin, t.oldBin); err != nil {
 		if rerr := selfupdate.RollbackError(err); rerr != nil {
 			mainLog.Load().Error().Err(rerr).Msg("could not rollback old binary")
 		}
