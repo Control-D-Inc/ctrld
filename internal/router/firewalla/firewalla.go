@@ -61,8 +61,8 @@ func (f *Firewalla) Setup() error {
 	if err != nil {
 		return fmt.Errorf("generating dnsmasq config: %w", err)
 	}
-	if err := os.WriteFile(firewallaDNSMasqConfigPath, []byte(data), 0600); err != nil {
-		return fmt.Errorf("writing ctrld config: %w", err)
+	if err := writeDNSMasqConfig(firewallaDNSMasqConfigPath, []byte(data)); err != nil {
+		return err
 	}
 
 	// Restart dnsmasq service.
@@ -87,6 +87,21 @@ func (f *Firewalla) Cleanup() error {
 		return fmt.Errorf("restartDNSMasq: %w", err)
 	}
 
+	return nil
+}
+
+// writeDNSMasqConfig writes the dnsmasq config snippet readable by all users.
+// Firewalla runs dnsmasq as "pi" and can reload it in place (SIGRTMIN) after it
+// has dropped root, so the file must be readable by "pi". os.WriteFile only
+// applies the mode when it creates the file, so a file left at 0600 by an older
+// ctrld version needs the explicit chmod.
+func writeDNSMasqConfig(path string, data []byte) error {
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		return fmt.Errorf("writing ctrld config: %w", err)
+	}
+	if err := os.Chmod(path, 0644); err != nil {
+		return fmt.Errorf("chmod ctrld config: %w", err)
+	}
 	return nil
 }
 
