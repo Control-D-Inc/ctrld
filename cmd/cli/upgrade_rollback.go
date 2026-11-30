@@ -128,6 +128,59 @@ func stopServiceAndWait(s service.Service, timeout time.Duration) error {
 	}
 }
 
+// upgradeSettleTime is how long a replaced service must keep running before an
+// upgrade reports success. Readiness is a single moment: on a low-memory router
+// the new service can pass it and then be refused memory a second later, which
+// left the old code reporting success with the service, and DNS, down.
+var upgradeSettleTime = 5 * time.Second
+
+// upgradeSettlePollInterval is how often serviceRunsFor re-checks the status.
+// A variable so tests can run the settle check in milliseconds.
+var upgradeSettlePollInterval = upgradeStopPollInterval
+
+// serviceStayedUp reports whether s keeps running for upgradeSettleTime after a
+// restart. If it stops, it is restarted once with restart, because the usual
+// cause is short-lived memory pressure from the upgrade's own processes, which
+// have exited by then.
+func serviceStayedUp(s service.Service, restart func() bool) bool {
+	if serviceRunsFor(s, upgradeSettleTime) {
+		return true
+	}
+	mainLog.Load().Warn().Msg("Service stopped after the new binary became ready, starting it again")
+	return restart() && serviceRunsFor(s, upgradeSettleTime)
+}
+
+// serviceRunsFor polls s for d and reports false once the service reads as
+// stopped twice with no running reading in between. One stopped reading is not
+// trusted: under the memory pressure this check looks for, the status check can
+// itself fail. On Tomato it is a shell script whose "ps | grep" prints "stopped"
+// when either is refused memory, with exit 0, so a running service reads as
+// stopped rather than as an error. A second reading one poll later usually runs
+// after the pressure has passed. A status that cannot be read at all (an error)
+// is not evidence either way. A pending stopped reading is confirmed even past
+// the deadline.
+func serviceRunsFor(s service.Service, d time.Duration) bool {
+	deadline := time.Now().Add(d)
+	stopped := 0
+	for {
+		st, err := s.Status()
+		switch {
+		case err != nil:
+		case st == service.StatusStopped:
+			stopped++
+			if stopped >= 2 {
+				return false
+			}
+		default:
+			stopped = 0
+		}
+		if stopped == 0 && !time.Now().Before(deadline) {
+			return true
+		}
+		time.Sleep(upgradeSettlePollInterval)
+	}
+}
+
 // binaryVersionWithRetry probes a binary's version, retrying transient exec failures
 // until timeout. Only the last error is reported: the earlier attempts are noise once a
 // retry has been made.

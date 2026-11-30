@@ -1805,19 +1805,6 @@ func (t *binarySwitch) install(action string) {
 	if t.svcInstalled {
 		mainLog.Load().Debug().Msg("Restarting ctrld service using new binary")
 	}
-	if doRestart() {
-		_ = os.Remove(t.oldBin)
-		_ = os.Chmod(t.bin, 0755)
-		ver, err := binaryVersionFn(t.bin)
-		if err != nil {
-			mainLog.Load().Warn().Err(err).Msg("Failed to get new binary version")
-			ver = "unknown version"
-		}
-		logVersionChange(action, fromVer, ver)
-		return
-	}
-
-	mainLog.Load().Warn().Msgf("%s failed: the new binary did not become ready", capitalize(action))
 	stop := func() error {
 		if !t.svcInstalled {
 			return nil
@@ -1830,6 +1817,33 @@ func (t *binarySwitch) install(action string) {
 		p.router.Cleanup()
 		p.resetDNSAfterServiceStop()
 		return nil
+	}
+	t.finish(action, fromVer, doRestart, stop)
+}
+
+// finish restarts the service on the committed binary and keeps the binary only
+// if the service becomes ready and then stays up; otherwise it rolls back with
+// stop and restart. Split from install so the decision can be tested with a
+// fake service.
+func (t *binarySwitch) finish(action, fromVer string, doRestart func() bool, stop func() error) {
+	if doRestart() {
+		_ = os.Chmod(t.bin, 0755)
+		// The probe is retried: on a router that does not overcommit memory, a
+		// second Go process started while the new service is starting can be
+		// refused memory and killed, which says nothing about the binary.
+		ver, err := binaryVersionWithRetry(t.bin, binaryVersionTimeout)
+		if err != nil {
+			mainLog.Load().Warn().Err(err).Msg("Failed to get new binary version")
+			ver = "unknown version"
+		}
+		if !t.svcInstalled || serviceStayedUp(t.s, doRestart) {
+			_ = os.Remove(t.oldBin)
+			logVersionChange(action, fromVer, ver)
+			return
+		}
+		mainLog.Load().Warn().Msgf("%s failed: the new service stopped after it became ready", capitalize(action))
+	} else {
+		mainLog.Load().Warn().Msgf("%s failed: the new binary did not become ready", capitalize(action))
 	}
 	if err := rollbackToPreviousBinary(t.bin, t.oldBin, stop, doRestart); err != nil {
 		mainLog.Load().Error().Err(err).Msg("Rollback did not complete")
