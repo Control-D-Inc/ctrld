@@ -3008,6 +3008,8 @@ func (p *prog) handleRecoveryForTransition(reason RecoveryReason, transitionID u
 
 	// Stops the OS resolver refresh of a network-change recovery; a no-op otherwise.
 	stopRefresh := func() {}
+	// Set when the upstream answered before any DNS settings change (#768).
+	var probedUpstream string
 
 	// In DNS intercept mode, don't tear down WFP/pf filters.
 	// Instead, enable recovery bypass so proxy() forwards queries to
@@ -3055,28 +3057,23 @@ func (p *prog) handleRecoveryForTransition(reason RecoveryReason, transitionID u
 				mainLog.Load().Warn().Err(err).Msg("DNS intercept recovery: failed to exempt DHCP nameservers — recovery queries may fail")
 			}
 		}
-	} else {
-		// Traditional flow: remove DNS settings to expose DHCP nameservers
-		if p.ownsDeviceDNS() {
-			recoveryResetDNSFn(p, false, false)
-		}
-
-		// Read the exposed nameservers right away, for an OS failure and for a
-		// network change. After a network change the OS resolver still holds
-		// the previous network's servers, and the wait below can need the new
-		// ones: on an IPv6-only network, an IPv4-only upstream comes back only
-		// once macOS starts its CLAT, and macOS discovers the NAT64 prefix by
-		// resolving ipv4only.arpa through ctrld's OS-resolver fallback.
-		if reason == RecoveryReasonOSFailure || reason == RecoveryReasonNetworkChange {
-			mainLog.Load().Debug().Msgf("%s; reinitializing OS resolver nameservers", recoveryReasonName(reason))
-			ns := initializeOsResolver(true, recoveryResolverReason)
-			p.noteOSResolverRead(ns)
-			if len(ns) == 0 {
-				mainLog.Load().Warn().Msg("No nameservers found for OS resolver; using existing values")
-			} else {
-				journal(mainLog.Load().Info()).Msgf("Reinitialized OS resolver with nameservers: %v", ns)
+	} else if reason == RecoveryReasonNetworkChange && p.ownsDeviceDNS() && !dnsIntercept && networkChangeProbeFirstFn() {
+		// Windows Standard mode: keep ctrld's DNS settings while an upstream
+		// answers, so no lookup leaks to the new network's resolver (#768).
+		recovered, err := p.probeBeforeDNSReset(recoveryCtx, upstreams, &diagnostic)
+		if err != nil {
+			if p.recoveryGen.Load() == gen {
+				outcome = recoveryOutcomeCanceled
 			}
+			return
 		}
+		probedUpstream = recovered
+		if probedUpstream == "" {
+			p.exposeResolversForRecovery(reason)
+			stopRefresh = p.refreshOSResolverWhileRecovering(recoveryCtx)
+		}
+	} else {
+		p.exposeResolversForRecovery(reason)
 		// A new network can publish its resolvers after the reset, as with
 		// RDNSS, so keep reading them until the upstream recovers.
 		if reason == RecoveryReasonNetworkChange {
@@ -3085,7 +3082,11 @@ func (p *prog) handleRecoveryForTransition(reason RecoveryReason, transitionID u
 	}
 
 	// Wait for the same upstream pool used to admit this recovery.
-	recovered, err := waitForUpstreamRecoveryFn(p, recoveryCtx, upstreams, &diagnostic)
+	recovered := probedUpstream
+	var err error
+	if recovered == "" {
+		recovered, err = waitForUpstreamRecoveryFn(p, recoveryCtx, upstreams, &diagnostic)
+	}
 	stopRefresh()
 	if err != nil {
 		if p.recoveryGen.Load() == gen {
@@ -3098,6 +3099,40 @@ func (p *prog) handleRecoveryForTransition(reason RecoveryReason, transitionID u
 		mainLog.Load().Debug().Msgf("Recovery generation %d was superseded after upstream success; skipping stale completion", gen)
 		return
 	}
+	p.completeUpstreamRecovery(reason, gen, recovered, interceptRecovery, &outcome)
+}
+
+// exposeResolversForRecovery is the traditional start of a Standard-mode
+// recovery: it sets the DNS settings to DHCP to expose the network's
+// nameservers, and reads them.
+func (p *prog) exposeResolversForRecovery(reason RecoveryReason) {
+	// Traditional flow: remove DNS settings to expose DHCP nameservers
+	if p.ownsDeviceDNS() {
+		recoveryResetDNSFn(p, false, false)
+	}
+
+	// Read the exposed nameservers right away, for an OS failure and for a
+	// network change. After a network change the OS resolver still holds
+	// the previous network's servers, and the wait for an upstream can need
+	// the new ones: on an IPv6-only network, an IPv4-only upstream comes back
+	// only once macOS starts its CLAT, and macOS discovers the NAT64 prefix
+	// by resolving ipv4only.arpa through ctrld's OS-resolver fallback.
+	if reason == RecoveryReasonOSFailure || reason == RecoveryReasonNetworkChange {
+		mainLog.Load().Debug().Msgf("%s; reinitializing OS resolver nameservers", recoveryReasonName(reason))
+		ns := initializeOsResolver(true, recoveryResolverReason)
+		p.noteOSResolverRead(ns)
+		if len(ns) == 0 {
+			mainLog.Load().Warn().Msg("No nameservers found for OS resolver; using existing values")
+		} else {
+			journal(mainLog.Load().Info()).Msgf("Reinitialized OS resolver with nameservers: %v", ns)
+		}
+	}
+}
+
+// completeUpstreamRecovery finishes a recovery once an upstream answered: it
+// clears the monitor state, re-applies the DNS settings and releases the
+// shared recovery state.
+func (p *prog) completeUpstreamRecovery(reason RecoveryReason, gen uint64, recovered string, interceptRecovery bool, outcome *string) {
 	// The reset ends the outage, so the down time is read before it. The name
 	// of the line is bounded, because an upstream key is operator text.
 	journalName := journalUpstreamName(recovered)
@@ -3158,7 +3193,7 @@ func (p *prog) handleRecoveryForTransition(reason RecoveryReason, transitionID u
 		mainLog.Load().Debug().Msgf("Recovery generation %d was superseded during completion; preserving successor state", gen)
 		return
 	}
-	outcome = recoveryOutcomeCompleted
+	*outcome = recoveryOutcomeCompleted
 	if interceptRecovery {
 		journal(mainLog.Load().Info()).Msg("DNS intercept recovery complete: disabling DHCP bypass, resuming normal flow")
 	}

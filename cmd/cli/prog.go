@@ -1822,6 +1822,7 @@ var (
 	monitorNetworkChangesFn                     = (*prog).monitorNetworkChanges
 	postRunFn                                   = (*prog).postRun
 	localResolverIPFn                           = router.LocalResolverIP
+	rfc1918AddressesFn                          = ctrld.Rfc1918Addresses
 	startDNSInterceptFn                         = (*prog).startDNSIntercept
 	ensureInterceptDNSTargetFn                  = (*prog).ensureInterceptDNSTarget
 	removeInterceptDNSTargetFn                  = (*prog).removeInterceptDNSTarget
@@ -1997,30 +1998,7 @@ func (p *prog) setDNS(systemNameservers []string) {
 	if lc == nil {
 		return
 	}
-	ns := lc.IP
-	switch {
-	case lc.IsDirectDnsListener():
-		// If ctrld is direct listener, use 127.0.0.1 as nameserver.
-		ns = "127.0.0.1"
-	case lc.Port != 53:
-		ns = "127.0.0.1"
-		if resolver := localResolverIPFn(); resolver != "" {
-			ns = resolver
-		}
-	default:
-		// If we ever reach here, it means ctrld is running on lc.IP port 53,
-		// so we could just use lc.IP as nameserver.
-	}
-
-	nameservers := []string{ns}
-	if needRFC1918Listeners(lc) {
-		nameservers = append(nameservers, ctrld.Rfc1918Addresses()...)
-	}
-	if needLocalIPv6Listener(p.cfg.Service.InterceptMode) {
-		nameservers = append(nameservers, "::1")
-	}
-
-	slices.Sort(nameservers)
+	nameservers := p.interfaceDNSNameservers(lc)
 
 	netIfaceName := ""
 	netIface := setDnsForRunningIfaceFn(p, nameservers)
@@ -2054,6 +2032,36 @@ func (p *prog) setDNS(systemNameservers []string) {
 			p.dnsWatchdog(netIface, nameservers)
 		}()
 	}
+}
+
+// interfaceDNSNameservers returns the addresses setDNS writes as the adapter
+// DNS for the listener lc, sorted.
+func (p *prog) interfaceDNSNameservers(lc *ctrld.ListenerConfig) []string {
+	ns := lc.IP
+	switch {
+	case lc.IsDirectDnsListener():
+		// If ctrld is direct listener, use 127.0.0.1 as nameserver.
+		ns = "127.0.0.1"
+	case lc.Port != 53:
+		ns = "127.0.0.1"
+		if resolver := localResolverIPFn(); resolver != "" {
+			ns = resolver
+		}
+	default:
+		// If we ever reach here, it means ctrld is running on lc.IP port 53,
+		// so we could just use lc.IP as nameserver.
+	}
+
+	nameservers := []string{ns}
+	if needRFC1918Listeners(lc) {
+		nameservers = append(nameservers, rfc1918AddressesFn()...)
+	}
+	if needLocalIPv6Listener(p.cfg.Service.InterceptMode) {
+		nameservers = append(nameservers, "::1")
+	}
+
+	slices.Sort(nameservers)
+	return nameservers
 }
 
 // configuredInterceptMode resolves the service's effective intercept mode without
