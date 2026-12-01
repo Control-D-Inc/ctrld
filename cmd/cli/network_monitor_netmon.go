@@ -64,10 +64,11 @@ type majorChangeMonitor struct {
 	logf   func(string, ...any)
 	waker  io.Closer // darwin route socket waker, nil elsewhere
 
-	mu     sync.Mutex
-	state  *netmon.State // last major state
-	nextID int
-	cbs    map[int]networkChangeFunc
+	mu       sync.Mutex
+	state    *netmon.State // last major state
+	nextID   int
+	cbs      map[int]networkChangeFunc
+	routeCbs map[int]func()
 }
 
 func newMajorChangeMonitor(logf func(string, ...any)) (*majorChangeMonitor, error) {
@@ -78,11 +79,12 @@ func newMajorChangeMonitor(logf func(string, ...any)) (*majorChangeMonitor, erro
 		return nil, err
 	}
 	m := &majorChangeMonitor{
-		mon:   mon,
-		bus:   bus,
-		logf:  logf,
-		state: mon.InterfaceState(),
-		cbs:   map[int]networkChangeFunc{},
+		mon:      mon,
+		bus:      bus,
+		logf:     logf,
+		state:    mon.InterfaceState(),
+		cbs:      map[int]networkChangeFunc{},
+		routeCbs: map[int]func(){},
 	}
 	m.client = bus.Client("ctrld.netmon")
 	eventbus.SubscribeFunc(m.client, m.onChange)
@@ -142,12 +144,40 @@ func (m *majorChangeMonitor) RegisterChangeCallback(cb networkChangeFunc) func()
 	}
 }
 
+// RegisterRouteChangeCallback adds a callback for route table changes, which
+// netmon does not report, and returns a function to remove it. Only the darwin
+// route socket waker calls it, from its reader goroutine.
+func (m *majorChangeMonitor) RegisterRouteChangeCallback(cb func()) func() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id := m.nextID
+	m.nextID++
+	m.routeCbs[id] = cb
+	return func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		delete(m.routeCbs, id)
+	}
+}
+
+func (m *majorChangeMonitor) routeChanged() {
+	m.mu.Lock()
+	cbs := make([]func(), 0, len(m.routeCbs))
+	for _, cb := range m.routeCbs {
+		cbs = append(cbs, cb)
+	}
+	m.mu.Unlock()
+	for _, cb := range cbs {
+		cb()
+	}
+}
+
 // Start starts the underlying monitor and, on darwin, the route socket waker.
 // Without the waker the monitor still runs; it only misses the messages
 // netmon v1.104 skips.
 func (m *majorChangeMonitor) Start() {
 	m.mon.Start()
-	w, err := startNetmonWaker(m.mon, m.logf)
+	w, err := startNetmonWaker(m.mon, m.routeChanged, m.logf)
 	if err != nil {
 		m.logf("route socket waker not started: %v", err)
 		return

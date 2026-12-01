@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -14,9 +15,15 @@ import (
 	"tailscale.com/net/netmon"
 )
 
-// startNetmonWaker starts the darwin route socket waker for mon.
-func startNetmonWaker(mon *netmon.Monitor, logf func(string, ...any)) (io.Closer, error) {
-	return startRouteSocketWaker(mon.Poll, logf)
+// startNetmonWaker starts the darwin route socket waker for mon. onRoute is
+// called for every batch that adds, deletes or changes a route.
+func startNetmonWaker(mon *netmon.Monitor, onRoute func(), logf func(string, ...any)) (io.Closer, error) {
+	w, err := startRouteSocketWaker(mon.Poll, logf)
+	if err != nil {
+		return nil, err
+	}
+	w.onRoute = onRoute
+	return w, nil
 }
 
 // netmon v1.104 on darwin drops route socket messages that netmon v1.74 used
@@ -104,6 +111,27 @@ func parseRouteMessages(b []byte) (msgs []route.Message, err error) {
 	return route.ParseRIB(route.RIBTypeRoute, b)
 }
 
+// isRouteTableChange reports whether msg adds, deletes or changes a route,
+// on any interface. netmon's state has no routes, so such a change wakes no
+// network change callback even when it moves where an address is routed.
+// ARP/NDP entries and routes the kernel cloned for one destination come and go
+// with traffic and are left out.
+func isRouteTableChange(msg route.Message) bool {
+	rm, ok := msg.(*route.RouteMessage)
+	if !ok || routeMessageDstIsLinkLocal(rm.Addrs) || rm.Flags&(unix.RTF_LLINFO|unix.RTF_WASCLONED) != 0 {
+		return false
+	}
+	switch rm.Type {
+	case unix.RTM_ADD, unix.RTM_DELETE, unix.RTM_CHANGE:
+		return true
+	}
+	return false
+}
+
+func anyRouteTableChange(msgs []route.Message) bool {
+	return slices.ContainsFunc(msgs, isRouteTableChange)
+}
+
 func anyNeedsNetmonWake(msgs []route.Message) bool {
 	for _, msg := range msgs {
 		if needsNetmonWake(msg) {
@@ -119,6 +147,7 @@ func anyNeedsNetmonWake(msgs []route.Message) bool {
 type routeSocketWaker struct {
 	f       *os.File
 	poll    func()
+	onRoute func() // called for route table changes; may be nil
 	logf    func(string, ...any)
 	stopped chan struct{} // closed when run returns
 }
@@ -161,6 +190,9 @@ func (w *routeSocketWaker) run() {
 		}
 		if anyNeedsNetmonWake(msgs) {
 			w.poll()
+		}
+		if w.onRoute != nil && anyRouteTableChange(msgs) {
+			w.onRoute()
 		}
 	}
 }

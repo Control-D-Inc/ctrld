@@ -52,3 +52,19 @@ func TestNetworkMonitorRegistersSourceCleanup(t *testing.T) {
 		t.Fatalf("registered callback never reached source reconciliation: %d", calls)
 	}
 }
+
+// The monitor hands route table changes, which netmon does not report, to
+// every registered route callback until it is removed.
+func TestMajorChangeMonitorRouteCallbacks(t *testing.T) {
+	m := &majorChangeMonitor{cbs: map[int]networkChangeFunc{}, routeCbs: map[int]func(){}}
+	var a, b int
+	removeA := m.RegisterRouteChangeCallback(func() { a++ })
+	m.RegisterRouteChangeCallback(func() { b++ })
+	m.routeChanged()
+	removeA()
+	m.routeChanged()
+	if a != 1 || b != 2 {
+		t.Fatalf("route callbacks ran a=%d b=%d, want a=1 b=2", a, b)
+	}
+	var _ routeChangeNotifier = m
+}

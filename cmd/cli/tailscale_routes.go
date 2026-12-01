@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/netip"
 	"net/url"
@@ -41,6 +42,12 @@ type tailscaleRoute struct {
 	// through the VPN DNS interface passthrough, which exists in non-exit mode
 	// only. Everywhere else it would be redirected back to ctrld.
 	NeedsPassthrough bool
+	// TunnelResolvers are plain port-53 IPv4 resolvers outside the Tailscale
+	// range, such as a cloud VPC resolver behind a subnet router. quad-100
+	// reaches them over the tunnel, and so through the passthrough, only when
+	// the host routes them to the Tailscale interface. The route is taken only
+	// after a route table lookup has shown that for every one of them.
+	TunnelResolvers []netip.Addr
 }
 
 // tailscaleResolverPath tells how quad-100 reaches one route resolver, as seen
@@ -54,27 +61,32 @@ const (
 	// tailscaleResolverViaPassthrough: plain DNS on port 53 to a Tailscale
 	// IPv4 address, reached on the tunnel interface.
 	tailscaleResolverViaPassthrough
+	// tailscaleResolverViaTunnelRoute: plain DNS on port 53 to another IPv4
+	// address. It reaches the passthrough only when the host routes it to the
+	// Tailscale interface (a subnet route), which the route table tells.
+	tailscaleResolverViaTunnelRoute
 	// tailscaleResolverLoops: plain DNS on port 53 to an address the
-	// passthrough does not cover (public, LAN, IPv6), or an unknown form.
+	// passthrough never covers (IPv6, unspecified), or an unknown form.
 	tailscaleResolverLoops
 )
 
 // classifyTailscaleResolver classifies one dnstype.Resolver Addr: a plain IP,
 // an IP:port, or an http(s) URL. Unknown forms are treated as looping, so the
 // suffix keeps going to Control D as it did before Tailscale routes existed.
-func classifyTailscaleResolver(addr string) tailscaleResolverPath {
+// For a plain port-53 resolver it also returns its address.
+func classifyTailscaleResolver(addr string) (tailscaleResolverPath, netip.Addr) {
 	addr = strings.TrimSpace(addr)
 	if strings.HasPrefix(addr, "http://") || strings.HasPrefix(addr, "https://") {
 		u, err := url.Parse(addr)
 		if err != nil || u.Hostname() == "" {
-			return tailscaleResolverLoops
+			return tailscaleResolverLoops, netip.Addr{}
 		}
 		if u.Port() != "53" {
-			return tailscaleResolverLoopFree
+			return tailscaleResolverLoopFree, netip.Addr{}
 		}
 		ip, err := netip.ParseAddr(u.Hostname())
 		if err != nil {
-			return tailscaleResolverLoops
+			return tailscaleResolverLoops, netip.Addr{}
 		}
 		return classifyTailscalePort53(ip)
 	}
@@ -83,22 +95,26 @@ func classifyTailscaleResolver(addr string) tailscaleResolverPath {
 	}
 	if ipp, err := netip.ParseAddrPort(addr); err == nil {
 		if ipp.Port() != 53 {
-			return tailscaleResolverLoopFree
+			return tailscaleResolverLoopFree, netip.Addr{}
 		}
 		return classifyTailscalePort53(ipp.Addr())
 	}
-	return tailscaleResolverLoops
+	return tailscaleResolverLoops, netip.Addr{}
 }
 
 // classifyTailscalePort53 classifies a plain port-53 resolver. The pf
-// passthrough is IPv4-only and covers only the tunnel interface, which carries
-// the Tailscale CGNAT range in non-exit mode.
-func classifyTailscalePort53(ip netip.Addr) tailscaleResolverPath {
+// passthrough is IPv4-only and covers only the tunnel interface. That carries
+// the Tailscale CGNAT range in non-exit mode, and any other IPv4 address the
+// host routes to the tunnel (an accepted subnet route).
+func classifyTailscalePort53(ip netip.Addr) (tailscaleResolverPath, netip.Addr) {
 	ip = ip.Unmap()
-	if ip.Is4() && tsaddr.CGNATRange().Contains(ip) {
-		return tailscaleResolverViaPassthrough
+	if !ip.Is4() || ip.IsUnspecified() || ip.IsLoopback() {
+		return tailscaleResolverLoops, netip.Addr{}
 	}
-	return tailscaleResolverLoops
+	if tsaddr.CGNATRange().Contains(ip) {
+		return tailscaleResolverViaPassthrough, ip
+	}
+	return tailscaleResolverViaTunnelRoute, ip
 }
 
 // parseTailscaleRoutes returns the sorted, normalized routes of a dns-config
@@ -111,7 +127,7 @@ func parseTailscaleRoutes(body []byte) ([]tailscaleRoute, error) {
 		return nil, err
 	}
 	byDomain := make(map[string]tailscaleRoute, len(cfg.Routes))
-	looping := 0
+	var looping []string
 	for suffix, resolvers := range cfg.Routes {
 		domain := normalizeVPNDomain(strings.TrimPrefix(strings.TrimSpace(suffix), "*."))
 		if !validTailscaleRouteDomain(domain) {
@@ -120,19 +136,26 @@ func parseTailscaleRoutes(body []byte) ([]tailscaleRoute, error) {
 		route := tailscaleRoute{Domain: domain}
 		loops := false
 		for _, resolver := range resolvers {
-			switch classifyTailscaleResolver(resolver.Addr) {
+			path, ip := classifyTailscaleResolver(resolver.Addr)
+			switch path {
 			case tailscaleResolverViaPassthrough:
 				route.NeedsPassthrough = true
+			case tailscaleResolverViaTunnelRoute:
+				route.NeedsPassthrough = true
+				route.TunnelResolvers = appendUniqueAddr(route.TunnelResolvers, ip)
 			case tailscaleResolverLoops:
 				loops = true
 			}
 		}
 		if loops {
-			looping++
+			looping = append(looping, domain)
 			continue
 		}
 		if prev, ok := byDomain[domain]; ok {
 			route.NeedsPassthrough = route.NeedsPassthrough || prev.NeedsPassthrough
+			for _, ip := range prev.TunnelResolvers {
+				route.TunnelResolvers = appendUniqueAddr(route.TunnelResolvers, ip)
+			}
 		}
 		byDomain[domain] = route
 	}
@@ -141,14 +164,47 @@ func parseTailscaleRoutes(body []byte) ([]tailscaleRoute, error) {
 		routes = append(routes, route)
 	}
 	slices.SortFunc(routes, func(a, b tailscaleRoute) int { return strings.Compare(a.Domain, b.Domain) })
-	if looping > 0 {
-		mainLog.Load().Debug().Msgf("Tailscale DNS config: skipped %d routes whose port-53 resolvers pf would redirect back to ctrld", looping)
+	if len(looping) > 0 {
+		slices.Sort(looping)
+		mainLog.Load().Debug().Msgf("Tailscale DNS config: skipped %d routes whose port-53 resolvers pf would redirect back to ctrld: %s",
+			len(looping), tailscaleDomainList(looping))
 	}
 	if len(routes) > maxTailscaleRoutes {
 		mainLog.Load().Warn().Msgf("Tailscale DNS config has %d routes; keeping the first %d", len(routes), maxTailscaleRoutes)
 		routes = routes[:maxTailscaleRoutes]
 	}
 	return routes, nil
+}
+
+// maxLoggedTailscaleDomains bounds the domain names one log line lists.
+const maxLoggedTailscaleDomains = 20
+
+// tailscaleDomainList joins domains for a log line, keeping the first
+// maxLoggedTailscaleDomains.
+func tailscaleDomainList(domains []string) string {
+	if len(domains) <= maxLoggedTailscaleDomains {
+		return strings.Join(domains, ", ")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(domains[:maxLoggedTailscaleDomains], ", "), len(domains)-maxLoggedTailscaleDomains)
+}
+
+func appendUniqueAddr(addrs []netip.Addr, ip netip.Addr) []netip.Addr {
+	if slices.Contains(addrs, ip) {
+		return addrs
+	}
+	return append(addrs, ip)
+}
+
+// tailscaleTunnelResolvers lists the resolvers of routes that are taken only
+// when the route table sends them to the Tailscale interface.
+func tailscaleTunnelResolvers(routes []tailscaleRoute) []netip.Addr {
+	var addrs []netip.Addr
+	for _, route := range routes {
+		for _, ip := range route.TunnelResolvers {
+			addrs = appendUniqueAddr(addrs, ip)
+		}
+	}
+	return addrs
 }
 
 func validTailscaleRouteDomain(domain string) bool {
@@ -182,13 +238,18 @@ func hasTailscaleResolver(configs []ctrld.VPNDNSConfig) bool {
 // every config whose servers include Tailscale's service IP. Other configs are
 // returned unchanged, so non-Tailscale resolvers never gain these routes.
 // Routes that need the pf passthrough are added only to a config that gets
-// one: a named interface in non-exit mode. It also returns the set of domains
-// that were added.
-func withTailscaleRouteDomains(configs []ctrld.VPNDNSConfig, routes []tailscaleRoute) ([]ctrld.VPNDNSConfig, map[string]bool) {
+// one: a named interface in non-exit mode. A route with tunnel resolvers is
+// added only when resolverIfaces, the route table's interface of each, names
+// that config's interface for all of them; otherwise quad-100's forward would
+// leave on another interface, where pf redirects it back to ctrld. It also
+// returns the set of domains that were added, and the domains it left out for
+// a resolver off the tunnel.
+func withTailscaleRouteDomains(configs []ctrld.VPNDNSConfig, routes []tailscaleRoute, resolverIfaces map[netip.Addr]string) ([]ctrld.VPNDNSConfig, map[string]bool, []string) {
 	if len(routes) == 0 {
-		return configs, nil
+		return configs, nil, nil
 	}
 	added := make(map[string]bool)
+	offTunnel := make(map[string]bool)
 	out := make([]ctrld.VPNDNSConfig, len(configs))
 	for i, config := range configs {
 		out[i] = config
@@ -201,6 +262,10 @@ func withTailscaleRouteDomains(configs []ctrld.VPNDNSConfig, routes []tailscaleR
 			if route.NeedsPassthrough && !hasPassthrough {
 				continue
 			}
+			if !resolversOnInterface(route.TunnelResolvers, resolverIfaces, config.InterfaceName) {
+				offTunnel[route.Domain] = true
+				continue
+			}
 			if !slices.Contains(merged, route.Domain) {
 				merged = append(merged, route.Domain)
 				added[route.Domain] = true
@@ -208,7 +273,25 @@ func withTailscaleRouteDomains(configs []ctrld.VPNDNSConfig, routes []tailscaleR
 		}
 		out[i].Domains = merged
 	}
-	return out, added
+	var skipped []string
+	for domain := range offTunnel {
+		if !added[domain] {
+			skipped = append(skipped, domain)
+		}
+	}
+	slices.Sort(skipped)
+	return out, added, skipped
+}
+
+// resolversOnInterface reports whether the route table sends every resolver to
+// iface. A resolver missing from ifaces was not looked up, or has no route.
+func resolversOnInterface(resolvers []netip.Addr, ifaces map[netip.Addr]string, iface string) bool {
+	for _, ip := range resolvers {
+		if got, ok := ifaces[ip]; !ok || got == "" || got != iface {
+			return false
+		}
+	}
+	return true
 }
 
 // tailscaleRouteState keeps the last good Tailscale route set and the bounded
@@ -331,4 +414,72 @@ func (m *vpnDNSManager) Close() {
 		m.publishSources(nil)
 	}
 	m.closed = true
+}
+
+// withTailscaleRoutes adds the Tailscale DNS routes to configs. It looks up
+// the interface of the routes' tunnel resolvers once per refresh, never per
+// query, and returns what it found for each of them ("" when there is no
+// route), for tunnelResolverRoutesChanged to compare against later. The caller
+// must hold m.discoveryMu.
+func (m *vpnDNSManager) withTailscaleRoutes(configs []ctrld.VPNDNSConfig) ([]ctrld.VPNDNSConfig, map[string]bool, map[netip.Addr]string) {
+	routes := m.tailscaleRoutesFor(configs)
+	resolvers := tailscaleTunnelResolvers(routes)
+	var ifaces map[netip.Addr]string
+	if len(resolvers) > 0 && m.tailscaleResolverInterfaces != nil {
+		ifaces = m.tailscaleResolverInterfaces(resolvers)
+	}
+	out, added, offTunnel := withTailscaleRouteDomains(configs, routes, ifaces)
+	if len(offTunnel) > 0 {
+		mainLog.Load().Debug().Msgf("Tailscale DNS config: skipped %d routes whose port-53 resolvers are not routed through Tailscale: %s",
+			len(offTunnel), tailscaleDomainList(offTunnel))
+	}
+	return out, added, resolverInterfaceSnapshot(resolvers, ifaces)
+}
+
+// resolverInterfaceSnapshot records the looked-up interface of each resolver,
+// "" for one without a route. Nil when there are no tunnel resolvers.
+func resolverInterfaceSnapshot(resolvers []netip.Addr, ifaces map[netip.Addr]string) map[netip.Addr]string {
+	if len(resolvers) == 0 {
+		return nil
+	}
+	snapshot := make(map[netip.Addr]string, len(resolvers))
+	for _, ip := range resolvers {
+		snapshot[ip] = ifaces[ip]
+	}
+	return snapshot
+}
+
+// tunnelResolverRoutesChanged looks up the tunnel resolvers of the applied
+// Tailscale routes again and reports whether any of them is now reached on
+// another interface, or gained or lost its route. A subnet route can come or
+// go while the tunnel stays up (--accept-routes, the subnet router stops
+// advertising), and no other network event reports that: a route kept after
+// its resolver left the tunnel sends quad-100's forward back to ctrld in a
+// loop. It does nothing, and looks up nothing, when no applied route has a
+// tunnel resolver.
+func (m *vpnDNSManager) tunnelResolverRoutesChanged() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	snapshot := m.tunnelResolverIfaces
+	lookup := m.tailscaleResolverInterfaces
+	m.mu.RUnlock()
+	if len(snapshot) == 0 || lookup == nil {
+		return false
+	}
+	resolvers := make([]netip.Addr, 0, len(snapshot))
+	for ip := range snapshot {
+		resolvers = append(resolvers, ip)
+	}
+	slices.SortFunc(resolvers, netip.Addr.Compare)
+	now := lookup(resolvers)
+	for _, ip := range resolvers {
+		if now[ip] != snapshot[ip] {
+			mainLog.Load().Debug().Msgf("Tailscale DNS route resolver %s moved from interface %q to %q; refreshing VPN DNS",
+				ip, snapshot[ip], now[ip])
+			return true
+		}
+	}
+	return false
 }

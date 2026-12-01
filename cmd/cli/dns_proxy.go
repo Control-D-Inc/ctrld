@@ -2329,6 +2329,9 @@ func (p *prog) monitorNetworkChanges() error {
 			p.reevaluateNetworkBound()
 		}
 	}))
+	if routes, ok := mon.(routeChangeNotifier); ok {
+		routes.RegisterRouteChangeCallback(p.scheduleTunnelResolverRecheck)
+	}
 	if !p.setNetMonitor(mon) {
 		_ = mon.Close()
 		mainLog.Load().Debug().Msg("network monitor discarded, ctrld is stopping")

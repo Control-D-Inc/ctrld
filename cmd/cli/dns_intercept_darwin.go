@@ -2287,12 +2287,15 @@ func (p *prog) pfWatchdog() {
 			// if macOS emits no further event.
 			tunnelChanged := p.checkTunnelInterfaceChanges()
 			pendingExemptions := p.vpnDNS != nil && p.vpnDNS.interceptExemptionsPending()
+			// A subnet route can come or go with no event at all. Looks up
+			// nothing unless a Tailscale route has a subnet-routed resolver.
+			resolverMoved := !p.pfStabilizing.Load() && p.vpnDNS.tunnelResolverRoutesChanged()
 			// Stabilization owns pf while a VPN's ruleset is still settling, and a
 			// refresh rebuilds and reloads the anchor - exactly the mutual overwriting
 			// that stabilization exists to stop. Nothing is lost by deferring: the
 			// pending tunnel state and pending exemptions both survive, and the next
 			// tick retries once stabilization has finished.
-			if (tunnelChanged || pendingExemptions) && p.vpnDNS != nil &&
+			if (tunnelChanged || pendingExemptions || resolverMoved) && p.vpnDNS != nil &&
 				!p.pfExecBackoffActive() && !p.pfStabilizing.Load() {
 				p.vpnDNS.Refresh(true)
 			}

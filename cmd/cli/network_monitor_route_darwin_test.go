@@ -57,6 +57,39 @@ func TestNeedsNetmonWake(t *testing.T) {
 	}
 }
 
+// Route adds, deletes and changes on any interface count as route table
+// changes: a subnet route can move a resolver from a utun to en0.
+func TestIsRouteTableChange(t *testing.T) {
+	v4 := &route.Inet4Addr{IP: [4]byte{10, 0, 0, 0}}
+	ll := &route.Inet6Addr{IP: [16]byte{0: 0xfe, 1: 0x80, 15: 1}}
+	rt := func(typ int, dst route.Addr, ifp string) route.Message {
+		return &route.RouteMessage{Type: typ, Addrs: routeTestAddrs(dst, ifp)}
+	}
+	tests := []struct {
+		name string
+		msg  route.Message
+		want bool
+	}{
+		{"utun route add", rt(unix.RTM_ADD, v4, "utun4"), true},
+		{"utun route delete", rt(unix.RTM_DELETE, v4, "utun4"), true},
+		{"en0 route change", rt(unix.RTM_CHANGE, v4, "en0"), true},
+		{"route without interface", rt(unix.RTM_DELETE, v4, ""), true},
+		{"RTM_MISS", rt(unix.RTM_MISS, v4, "utun4"), false},
+		{"RTM_GET reply", rt(unix.RTM_GET, v4, "utun4"), false},
+		{"link-local route", rt(unix.RTM_ADD, ll, "utun4"), false},
+		{"ARP entry", &route.RouteMessage{Type: unix.RTM_ADD, Flags: unix.RTF_LLINFO, Addrs: routeTestAddrs(v4, "en0")}, false},
+		{"cloned host route", &route.RouteMessage{Type: unix.RTM_DELETE, Flags: unix.RTF_WASCLONED, Addrs: routeTestAddrs(v4, "en0")}, false},
+		{"address message", &route.InterfaceAddrMessage{Type: unix.RTM_NEWADDR, Addrs: routeTestAddrs(v4, "utun4")}, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isRouteTableChange(tc.msg); got != tc.want {
+				t.Fatalf("isRouteTableChange() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // Close unblocks the pending read and stops the reader goroutine.
 func TestRouteSocketWakerClose(t *testing.T) {
 	w, err := startRouteSocketWaker(func() {}, t.Logf)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"runtime"
 	"sort"
 	"strings"
@@ -59,6 +60,14 @@ type vpnDNSManager struct {
 	// that Tailscale resolves internally and does not publish to the OS. Nil
 	// where the OS already exposes them.
 	discoverTailscaleRoutes func(context.Context) ([]tailscaleRoute, error)
+	// tailscaleResolverInterfaces looks up, in the route table, the interface
+	// that reaches each Tailscale route resolver outside the Tailscale range.
+	// Nil looks up nothing, so routes that need it are left out.
+	tailscaleResolverInterfaces func([]netip.Addr) map[netip.Addr]string
+	// tunnelResolverIfaces is the interface of each tunnel resolver of the
+	// applied Tailscale routes when they were applied ("" without a route).
+	// Guarded by mu.
+	tunnelResolverIfaces map[netip.Addr]string
 	// tailscale keeps the last good Tailscale route set and the bounded retry
 	// after a failed LocalAPI read.
 	tailscale tailscaleRouteState
@@ -96,11 +105,12 @@ const vpnDNSRefreshKey = "vpn_dns_refresh"
 // the OS-level intercept rules to permit ctrld's outbound queries to those IPs.
 func newVPNDNSManager(exemptFunc vpnDNSExemptFunc) *vpnDNSManager {
 	return &vpnDNSManager{
-		routes:                  make(map[string][]string),
-		discoverVPNDNS:          ctrld.DiscoverVPNDNS,
-		discoverTailscaleRoutes: discoverTailscaleRoutesFn,
-		onServersChanged:        exemptFunc,
-		publishSources:          ctrld.SetVPNDNSSources,
+		routes:                      make(map[string][]string),
+		discoverVPNDNS:              ctrld.DiscoverVPNDNS,
+		discoverTailscaleRoutes:     discoverTailscaleRoutesFn,
+		tailscaleResolverInterfaces: tailscaleResolverInterfacesFn,
+		onServersChanged:            exemptFunc,
+		publishSources:              ctrld.SetVPNDNSSources,
 	}
 }
 
@@ -170,7 +180,7 @@ func (m *vpnDNSManager) refreshOnce(guardAgainstNoNameservers bool) {
 	}
 	// Tailscale routes go in after exit mode is known: routes that need the
 	// pf passthrough are skipped in exit mode.
-	configs, tailscaleDomains := withTailscaleRouteDomains(configs, m.tailscaleRoutesFor(configs))
+	configs, tailscaleDomains, tunnelResolverIfaces := m.withTailscaleRoutes(configs)
 	if len(tailscaleDomains) > 0 {
 		logger.Debug().Msgf("Added %d Tailscale DNS routes -> Tailscale resolver", len(tailscaleDomains))
 	}
@@ -204,6 +214,7 @@ func (m *vpnDNSManager) refreshOnce(guardAgainstNoNameservers bool) {
 	// an unguarded/second empty discovery clears stale state below.
 	m.retainedAfterEmptyDiscovery = false
 	m.configs = configs
+	m.tunnelResolverIfaces = tunnelResolverIfaces
 	m.publishSourcesLocked(configs)
 
 	// Build domain -> DNS servers mapping
@@ -314,13 +325,14 @@ func (m *vpnDNSManager) RefreshRoutesOnly() (routes, domainlessServers, exemptio
 			}
 		}
 	}
-	configs, _ = withTailscaleRouteDomains(configs, m.tailscaleRoutesFor(configs))
+	configs, _, tunnelResolverIfaces := m.withTailscaleRoutes(configs)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	m.retainedAfterEmptyDiscovery = false
 	m.configs = configs
+	m.tunnelResolverIfaces = tunnelResolverIfaces
 	m.publishSourcesLocked(configs)
 	m.routes, _ = buildVPNDNSRoutes(configs)
 

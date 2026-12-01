@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -20,13 +21,16 @@ import (
 // tailscaleDNSConfigFixture is a reduced LocalAPI dns-config response with
 // Split DNS zones, App Connector routes, a connector IP literal and the root.
 // tail.example is a Split DNS zone on a tailnet resolver, which pf passes only
-// in non-exit mode. lan.example and pub.example use resolvers off the tunnel,
-// and mixed.example has one of each; pf would redirect those back to ctrld.
+// in non-exit mode. vpc.example, lan.example and pub.example use plain IPv4
+// resolvers outside the Tailscale range: pf passes them only when the host
+// routes them to the Tailscale interface (a subnet route). mixed.example has
+// one of each. v6.example uses an IPv6 resolver, which pf never passes.
 const tailscaleDNSConfigFixture = `{
 	"Resolvers": [],
 	"Routes": {
 		"corp.example.":                [],
 		"tail.example":                 [{"Addr": "100.64.0.2"}],
+		"vpc.example":                  [{"Addr": "10.0.0.2"}],
 		"lan.example":                  [{"Addr": "192.168.1.2"}],
 		"pub.example":                  [{"Addr": "8.8.8.8"}],
 		"v6.example":                   [{"Addr": "fd7a:115c:a1e0::2"}],
@@ -54,11 +58,15 @@ func TestParseTailscaleRoutes(t *testing.T) {
 		{Domain: "cd.backend.example.co.jp"},
 		{Domain: "corp.example"},
 		{Domain: "doh.example"},
+		{Domain: "lan.example", NeedsPassthrough: true, TunnelResolvers: []netip.Addr{netip.MustParseAddr("192.168.1.2")}},
+		{Domain: "mixed.example", NeedsPassthrough: true, TunnelResolvers: []netip.Addr{netip.MustParseAddr("10.0.0.2")}},
+		{Domain: "pub.example", NeedsPassthrough: true, TunnelResolvers: []netip.Addr{netip.MustParseAddr("8.8.8.8")}},
 		{Domain: "queue.rmq4.example.com"},
 		{Domain: "tail.example", NeedsPassthrough: true},
+		{Domain: "vpc.example", NeedsPassthrough: true, TunnelResolvers: []netip.Addr{netip.MustParseAddr("10.0.0.2")}},
 		{Domain: "wild.example"},
 	}
-	if !slices.Equal(got, want) {
+	if !slices.EqualFunc(got, want, tailscaleRouteEqual) {
 		t.Fatalf("parseTailscaleRoutes() = %v, want %v", got, want)
 	}
 
@@ -67,25 +75,44 @@ func TestParseTailscaleRoutes(t *testing.T) {
 	}
 }
 
+func tailscaleRouteEqual(a, b tailscaleRoute) bool {
+	return a.Domain == b.Domain && a.NeedsPassthrough == b.NeedsPassthrough && slices.Equal(a.TunnelResolvers, b.TunnelResolvers)
+}
+
 func TestClassifyTailscaleResolver(t *testing.T) {
 	for addr, want := range map[string]tailscaleResolverPath{
 		"http://100.95.61.111:34024/dns-query": tailscaleResolverLoopFree,
 		"https://dns.example/dns-query":        tailscaleResolverLoopFree,
 		"100.64.0.2:5353":                      tailscaleResolverLoopFree,
+		"10.0.0.2:5353":                        tailscaleResolverLoopFree,
 		"100.64.0.2":                           tailscaleResolverViaPassthrough,
 		"100.64.0.2:53":                        tailscaleResolverViaPassthrough,
 		"http://100.64.0.2:53/dns-query":       tailscaleResolverViaPassthrough,
-		"10.0.0.2":                             tailscaleResolverLoops,
-		"8.8.8.8":                              tailscaleResolverLoops,
+		"10.0.0.2":                             tailscaleResolverViaTunnelRoute,
+		"10.0.0.2:53":                          tailscaleResolverViaTunnelRoute,
+		"::ffff:10.0.0.2":                      tailscaleResolverViaTunnelRoute,
+		"8.8.8.8":                              tailscaleResolverViaTunnelRoute,
+		"0.0.0.0":                              tailscaleResolverLoops,
+		"127.0.0.1":                            tailscaleResolverLoops,
 		"fd7a:115c:a1e0::2":                    tailscaleResolverLoops,
 		"[2001:db8::1]:53":                     tailscaleResolverLoops,
 		"http://dns.example:53/":               tailscaleResolverLoops,
 		"tls://dns.example":                    tailscaleResolverLoops,
 		"":                                     tailscaleResolverLoops,
 	} {
-		if got := classifyTailscaleResolver(addr); got != want {
+		if got, _ := classifyTailscaleResolver(addr); got != want {
 			t.Errorf("classifyTailscaleResolver(%q) = %d, want %d", addr, got, want)
 		}
+	}
+}
+
+func TestParseTailscaleRoutesLogsSkippedDomains(t *testing.T) {
+	logs := captureMainLog(t)
+	if _, err := parseTailscaleRoutes([]byte(tailscaleDNSConfigFixture)); err != nil {
+		t.Fatal(err)
+	}
+	if want := "skipped 1 routes whose port-53 resolvers pf would redirect back to ctrld: v6.example"; !strings.Contains(logs.String(), want) {
+		t.Fatalf("log does not name the skipped route %q: %s", want, logs.String())
 	}
 }
 
@@ -118,7 +145,7 @@ func TestWithTailscaleRouteDomainsOnlyExtendsTailscaleResolver(t *testing.T) {
 		{InterfaceName: "utun4", Servers: []string{"100.100.100.100", "fd7a:115c:a1e0::53"}, Domains: []string{"tailnet.ts.net", "corp.example"}},
 		{InterfaceName: "en0", Servers: []string{"192.168.1.1"}, Domains: []string{"lan"}},
 	}
-	got, added := withTailscaleRouteDomains(configs, []tailscaleRoute{{Domain: "corp.example"}, {Domain: "backend.example.de"}})
+	got, added, _ := withTailscaleRouteDomains(configs, []tailscaleRoute{{Domain: "corp.example"}, {Domain: "backend.example.de"}}, nil)
 
 	if !added["backend.example.de"] || added["corp.example"] {
 		t.Fatalf("added = %v, want only backend.example.de", added)
@@ -134,6 +161,23 @@ func TestWithTailscaleRouteDomainsOnlyExtendsTailscaleResolver(t *testing.T) {
 	}
 }
 
+// stubResolverInterfaces makes the route table send each resolver to the
+// interface named in ifaces, and records the addresses looked up.
+func stubResolverInterfaces(m *vpnDNSManager, ifaces map[string]string) *[][]netip.Addr {
+	var calls [][]netip.Addr
+	m.tailscaleResolverInterfaces = func(addrs []netip.Addr) map[netip.Addr]string {
+		calls = append(calls, slices.Clone(addrs))
+		out := make(map[netip.Addr]string)
+		for _, addr := range addrs {
+			if iface, ok := ifaces[addr.String()]; ok {
+				out[addr] = iface
+			}
+		}
+		return out
+	}
+	return &calls
+}
+
 func TestVPNDNSRefreshRoutesTailscaleRoutesToQuad100(t *testing.T) {
 	m := newVPNDNSManager(nil)
 	m.discoverVPNDNS = func(context.Context) []ctrld.VPNDNSConfig {
@@ -145,15 +189,18 @@ func TestVPNDNSRefreshRoutesTailscaleRoutesToQuad100(t *testing.T) {
 	m.discoverTailscaleRoutes = func(context.Context) ([]tailscaleRoute, error) {
 		return parseTailscaleRoutes([]byte(tailscaleDNSConfigFixture))
 	}
+	// 10.0.0.2 sits behind a subnet router, the LAN resolver and the public
+	// resolver leave on the Wi-Fi interface.
+	stubResolverInterfaces(m, map[string]string{"10.0.0.2": "utun4", "192.168.1.2": "en0", "8.8.8.8": "en0"})
 
 	m.Refresh(true)
 
-	for _, name := range []string{"host.corp.example.", "backend.example.de.", "x.cd.backend.example.co.jp.", "host.tail.example."} {
+	for _, name := range []string{"host.corp.example.", "backend.example.de.", "x.cd.backend.example.co.jp.", "host.tail.example.", "host.vpc.example.", "host.mixed.example."} {
 		if got := m.UpstreamForDomain(name); !slices.Equal(got, []string{"100.100.100.100"}) {
 			t.Errorf("UpstreamForDomain(%q) = %v, want quad-100", name, got)
 		}
 	}
-	for _, name := range []string{"example.de.", "other.example.com.", "46.30.138.82.", "host.lan.example.", "host.pub.example.", "host.v6.example.", "host.mixed.example."} {
+	for _, name := range []string{"example.de.", "other.example.com.", "46.30.138.82.", "host.lan.example.", "host.pub.example.", "host.v6.example."} {
 		if got := m.UpstreamForDomain(name); got != nil {
 			t.Errorf("UpstreamForDomain(%q) = %v, want no route", name, got)
 		}
@@ -261,9 +308,13 @@ func TestVPNDNSRefreshSkipsPassthroughRoutesInExitMode(t *testing.T) {
 			m.discoverTailscaleRoutes = func(context.Context) ([]tailscaleRoute, error) {
 				return parseTailscaleRoutes([]byte(tailscaleDNSConfigFixture))
 			}
+			stubResolverInterfaces(m, map[string]string{"10.0.0.2": "utun4"})
 
 			m.Refresh(true)
 
+			if got := m.UpstreamForDomain("host.vpc.example."); tc.wantTail != (got != nil) {
+				t.Fatalf("subnet-routed Split DNS route = %v (exit mode %v)", got, tc.exitMode)
+			}
 			// A peerAPI DoH connector never crosses pf's port-53 redirect.
 			if got := m.UpstreamForDomain("api.backend.example.de."); !slices.Equal(got, []string{"100.100.100.100"}) {
 				t.Fatalf("connector route = %v, want quad-100", got)
@@ -444,7 +495,10 @@ func TestDiscoverTailscaleRoutesFromLocalAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(got, tailscaleRoute{Domain: "corp.example"}) || !slices.Contains(got, tailscaleRoute{Domain: "backend.example.de"}) {
+	hasRoute := func(domain string) bool {
+		return slices.ContainsFunc(got, func(r tailscaleRoute) bool { return tailscaleRouteEqual(r, tailscaleRoute{Domain: domain}) })
+	}
+	if !hasRoute("corp.example") || !hasRoute("backend.example.de") {
 		t.Fatalf("routes = %v", got)
 	}
 
@@ -458,5 +512,236 @@ func TestDiscoverTailscaleRoutesFromLocalAPI(t *testing.T) {
 
 	if _, err := discoverTailscaleRoutesFrom(context.Background(), nil); !errors.Is(err, errTailscaleLocalAPIUnavailable) {
 		t.Fatalf("err = %v, want errTailscaleLocalAPIUnavailable", err)
+	}
+}
+
+// A Split DNS route to a resolver behind a subnet router (a cloud VPC
+// resolver such as 10.0.0.2) is taken only while the route table sends that
+// resolver to the Tailscale interface. On the LAN, with no route, or in
+// exit-node mode it keeps going to Control D, because quad-100's forward
+// would leave where pf redirects it back to ctrld.
+func TestVPNDNSRefreshSubnetRoutedResolver(t *testing.T) {
+	const body = `{"Routes": {"int.corp.example": [{"Addr": "10.0.0.2"}], "connector.example": [{"Addr": "http://100.95.61.111:34024/dns-query"}]}}`
+	for _, tc := range []struct {
+		name      string
+		ifaces    map[string]string
+		exitMode  bool
+		wantRoute bool
+		wantLog   string
+	}{
+		{name: "subnet route on the tunnel", ifaces: map[string]string{"10.0.0.2": "utun4"}, wantRoute: true},
+		{name: "resolver on the LAN", ifaces: map[string]string{"10.0.0.2": "en0"}, wantLog: "not routed through Tailscale: int.corp.example"},
+		{name: "resolver on another tunnel", ifaces: map[string]string{"10.0.0.2": "utun7"}, wantLog: "not routed through Tailscale: int.corp.example"},
+		{name: "no route", ifaces: map[string]string{}, wantLog: "not routed through Tailscale: int.corp.example"},
+		{name: "exit node", ifaces: map[string]string{"10.0.0.2": "utun4"}, exitMode: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureMainLog(t)
+			m := newVPNDNSManager(nil)
+			m.discoverVPNDNS = func(context.Context) []ctrld.VPNDNSConfig {
+				return []ctrld.VPNDNSConfig{{InterfaceName: "utun4", Servers: []string{"100.100.100.100"}, Domains: []string{"tailnet.ts.net"}, IsExitMode: tc.exitMode}}
+			}
+			m.discoverTailscaleRoutes = func(context.Context) ([]tailscaleRoute, error) {
+				return parseTailscaleRoutes([]byte(body))
+			}
+			calls := stubResolverInterfaces(m, tc.ifaces)
+
+			m.Refresh(true)
+
+			got := m.UpstreamForDomain("cloudm.int.corp.example.")
+			if tc.wantRoute && !slices.Equal(got, []string{"100.100.100.100"}) {
+				t.Fatalf("subnet-routed Split DNS route = %v, want quad-100", got)
+			}
+			if !tc.wantRoute && got != nil {
+				t.Fatalf("subnet-routed Split DNS route = %v, want none", got)
+			}
+			if got := m.UpstreamForDomain("api.connector.example."); !slices.Equal(got, []string{"100.100.100.100"}) {
+				t.Fatalf("connector route = %v, want quad-100", got)
+			}
+			if want := [][]netip.Addr{{netip.MustParseAddr("10.0.0.2")}}; !slices.EqualFunc(*calls, want, slices.Equal) {
+				t.Fatalf("route lookups = %v, want one lookup of the resolver per refresh", *calls)
+			}
+			if tc.wantLog != "" && !strings.Contains(logs.String(), tc.wantLog) {
+				t.Fatalf("log does not name the skipped route %q: %s", tc.wantLog, logs.String())
+			}
+		})
+	}
+}
+
+// Without a route table lookup a subnet-routed resolver is never trusted.
+func TestVPNDNSRefreshSubnetRoutedResolverWithoutLookup(t *testing.T) {
+	m := newVPNDNSManager(nil)
+	m.tailscaleResolverInterfaces = nil
+	m.discoverVPNDNS = func(context.Context) []ctrld.VPNDNSConfig {
+		return []ctrld.VPNDNSConfig{{InterfaceName: "utun4", Servers: []string{"100.100.100.100"}, Domains: []string{"tailnet.ts.net"}}}
+	}
+	m.discoverTailscaleRoutes = func(context.Context) ([]tailscaleRoute, error) {
+		return parseTailscaleRoutes([]byte(`{"Routes": {"int.corp.example": [{"Addr": "10.0.0.2"}]}}`))
+	}
+
+	m.Refresh(true)
+
+	if got := m.UpstreamForDomain("cloudm.int.corp.example."); got != nil {
+		t.Fatalf("route = %v without a route lookup, want none", got)
+	}
+}
+
+// RefreshRoutesOnly, the post-settle path, applies the same check.
+func TestVPNDNSRefreshRoutesOnlySubnetRoutedResolver(t *testing.T) {
+	m := newVPNDNSManager(nil)
+	m.discoverVPNDNS = func(context.Context) []ctrld.VPNDNSConfig {
+		return []ctrld.VPNDNSConfig{{InterfaceName: "utun4", Servers: []string{"100.100.100.100"}, Domains: []string{"tailnet.ts.net"}}}
+	}
+	m.discoverTailscaleRoutes = func(context.Context) ([]tailscaleRoute, error) {
+		return parseTailscaleRoutes([]byte(`{"Routes": {"int.corp.example": [{"Addr": "10.0.0.2"}], "home.example": [{"Addr": "192.168.1.2"}]}}`))
+	}
+	stubResolverInterfaces(m, map[string]string{"10.0.0.2": "utun4", "192.168.1.2": "en0"})
+
+	m.RefreshRoutesOnly()
+
+	if got := m.UpstreamForDomain("cloudm.int.corp.example."); !slices.Equal(got, []string{"100.100.100.100"}) {
+		t.Fatalf("subnet-routed route = %v, want quad-100", got)
+	}
+	if got := m.UpstreamForDomain("nas.home.example."); got != nil {
+		t.Fatalf("LAN-routed route = %v, want none", got)
+	}
+}
+
+// A subnet route withdrawn while the tunnel stays up produces no network
+// change event. The recheck looks the resolver up again, sees that it left the
+// tunnel and refreshes, so the domain stops going to quad-100 (whose forward
+// would now loop back through pf). A route that appears later is picked up
+// the same way.
+func TestTunnelResolverRecheckFollowsRouteChanges(t *testing.T) {
+	m := newVPNDNSManager(nil)
+	m.discoverVPNDNS = func(context.Context) []ctrld.VPNDNSConfig {
+		return []ctrld.VPNDNSConfig{{InterfaceName: "utun4", Servers: []string{"100.100.100.100"}, Domains: []string{"tailnet.ts.net"}}}
+	}
+	m.discoverTailscaleRoutes = func(context.Context) ([]tailscaleRoute, error) {
+		return parseTailscaleRoutes([]byte(`{"Routes": {"int.corp.example": [{"Addr": "10.0.0.2"}]}}`))
+	}
+	var mu sync.Mutex
+	via := "utun4"
+	lookups := 0
+	m.tailscaleResolverInterfaces = func(addrs []netip.Addr) map[netip.Addr]string {
+		mu.Lock()
+		defer mu.Unlock()
+		lookups++
+		if via == "" {
+			return map[netip.Addr]string{}
+		}
+		return map[netip.Addr]string{addrs[0]: via}
+	}
+	setVia := func(iface string) {
+		mu.Lock()
+		via = iface
+		mu.Unlock()
+	}
+	p := &prog{vpnDNS: m}
+	const domain = "cloudm.int.corp.example."
+
+	m.Refresh(true)
+	if got := m.UpstreamForDomain(domain); !slices.Equal(got, []string{"100.100.100.100"}) {
+		t.Fatalf("route with the resolver on the tunnel = %v, want quad-100", got)
+	}
+
+	p.recheckTunnelResolverRoutes()
+	if got := m.UpstreamForDomain(domain); !slices.Equal(got, []string{"100.100.100.100"}) {
+		t.Fatalf("route after an unchanged recheck = %v, want quad-100", got)
+	}
+
+	setVia("en0") // --accept-routes=false: the resolver is now off the tunnel
+	p.recheckTunnelResolverRoutes()
+	if got := m.UpstreamForDomain(domain); got != nil {
+		t.Fatalf("route after the subnet route left the tunnel = %v, want none", got)
+	}
+
+	setVia("") // no route at all
+	p.recheckTunnelResolverRoutes()
+	if got := m.UpstreamForDomain(domain); got != nil {
+		t.Fatalf("route without a route to the resolver = %v, want none", got)
+	}
+
+	setVia("utun4") // the subnet route is accepted again
+	p.recheckTunnelResolverRoutes()
+	if got := m.UpstreamForDomain(domain); !slices.Equal(got, []string{"100.100.100.100"}) {
+		t.Fatalf("route after the subnet route came back = %v, want quad-100", got)
+	}
+}
+
+// The recheck looks nothing up when no applied route has a subnet-routed
+// resolver, so the pf watchdog tick costs nothing for everyone else.
+func TestTunnelResolverRecheckIdleWithoutSubnetResolvers(t *testing.T) {
+	m := newVPNDNSManager(nil)
+	m.discoverVPNDNS = func(context.Context) []ctrld.VPNDNSConfig {
+		return []ctrld.VPNDNSConfig{{InterfaceName: "utun4", Servers: []string{"100.100.100.100"}, Domains: []string{"tailnet.ts.net"}}}
+	}
+	m.discoverTailscaleRoutes = func(context.Context) ([]tailscaleRoute, error) {
+		return parseTailscaleRoutes([]byte(`{"Routes": {"tail.example": [{"Addr": "100.64.0.2"}]}}`))
+	}
+	calls := stubResolverInterfaces(m, nil)
+	m.Refresh(true)
+	if m.tunnelResolverRoutesChanged() {
+		t.Fatal("recheck reported a change without subnet-routed resolvers")
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("route lookups = %v, want none", *calls)
+	}
+	var nilManager *vpnDNSManager
+	if nilManager.tunnelResolverRoutesChanged() {
+		t.Fatal("nil manager reported a change")
+	}
+}
+
+// The recheck is a background refresh: it never runs after shutdown, and it
+// leaves pf alone while a VPN's ruleset is settling.
+func TestTunnelResolverRecheckGates(t *testing.T) {
+	m := newVPNDNSManager(nil)
+	refreshes := 0
+	m.discoverVPNDNS = func(context.Context) []ctrld.VPNDNSConfig {
+		refreshes++
+		return nil
+	}
+	m.tunnelResolverIfaces = map[netip.Addr]string{netip.MustParseAddr("10.0.0.2"): "utun4"}
+	stubResolverInterfaces(m, map[string]string{"10.0.0.2": "en0"})
+	p := &prog{vpnDNS: m}
+
+	p.pfStabilizing.Store(true)
+	p.recheckTunnelResolverRoutes()
+	if refreshes != 0 {
+		t.Fatalf("refreshed while pf is stabilizing (%d refreshes)", refreshes)
+	}
+	p.pfStabilizing.Store(false)
+
+	p.closeNetMonitor()
+	p.recheckTunnelResolverRoutes()
+	if refreshes != 0 {
+		t.Fatalf("refreshed after shutdown (%d refreshes)", refreshes)
+	}
+}
+
+// A burst of route socket messages from one route change runs one recheck.
+func TestScheduleTunnelResolverRecheckCoalesces(t *testing.T) {
+	m := newVPNDNSManager(nil)
+	var lookups atomic.Int32
+	done := make(chan struct{}, 4)
+	m.tunnelResolverIfaces = map[netip.Addr]string{netip.MustParseAddr("10.0.0.2"): "utun4"}
+	m.tailscaleResolverInterfaces = func(addrs []netip.Addr) map[netip.Addr]string {
+		lookups.Add(1)
+		done <- struct{}{}
+		return map[netip.Addr]string{addrs[0]: "utun4"}
+	}
+	p := &prog{vpnDNS: m}
+	for range 5 {
+		p.scheduleTunnelResolverRecheck()
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scheduled recheck never ran")
+	}
+	time.Sleep(tunnelResolverRecheckDelay + 200*time.Millisecond)
+	if got := lookups.Load(); got != 1 {
+		t.Fatalf("rechecks = %d for one burst, want 1", got)
 	}
 }

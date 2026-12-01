@@ -422,6 +422,10 @@ type prog struct {
 	// is serialized with shutdown under netMonitorMu; no Add races with Wait.
 	netMonitorWG        sync.WaitGroup
 	netMonitorCloseOnce sync.Once
+	// tunnelResolverRecheckTimer is the pending route table recheck of the
+	// Tailscale tunnel resolvers. Protected by tunnelResolverRecheckMu.
+	tunnelResolverRecheckMu    sync.Mutex
+	tunnelResolverRecheckTimer *time.Timer
 	// Published by the joined initializer; read only after runDone.
 	waitNetworkJournal func()
 }
