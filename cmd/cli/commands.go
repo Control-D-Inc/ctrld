@@ -323,6 +323,7 @@ func initRunCmd() *cobra.Command {
 	runCmd.Flags().StringVarP(&secondaryUpstream, "secondary_upstream", "", "", "Secondary upstream endpoint")
 	runCmd.Flags().StringSliceVarP(&domains, "domains", "", nil, "List of domain to apply in a split DNS policy")
 	runCmd.Flags().StringVarP(&logPath, "log", "", "", "Path to log file")
+	runCmd.Flags().StringVarP(&logLevelFlag, logLevelFlagName, "", "", logLevelFlagUsage)
 	runCmd.Flags().IntVarP(&cacheSize, "cache_size", "", 0, "Enable cache with size items")
 	runCmd.Flags().StringVarP(&cdUID, cdUidFlagName, "", "", "Control D resolver uid")
 	runCmd.Flags().StringVarP(&cdOrg, cdOrgFlagName, "", "", "Control D provision token")
@@ -436,6 +437,9 @@ NOTE: running "ctrld start" without any arguments will start already installed c
 			// the child process would Fatal() on the invalid value, and the parent would
 			// then uninstall — confusing and destructive.
 			if !validateInterceptModeFlag(interceptMode) {
+				return
+			}
+			if !validateLogLevelFlag(nil) {
 				return
 			}
 
@@ -877,6 +881,7 @@ NOTE: running "ctrld start" without any arguments will start already installed c
 	startCmd.Flags().StringVarP(&secondaryUpstream, "secondary_upstream", "", "", "Secondary upstream endpoint")
 	startCmd.Flags().StringSliceVarP(&domains, "domains", "", nil, "List of domain to apply in a split DNS policy")
 	startCmd.Flags().StringVarP(&logPath, "log", "", "", "Path to log file")
+	startCmd.Flags().StringVarP(&logLevelFlag, logLevelFlagName, "", "", logLevelFlagUsage)
 	startCmd.Flags().IntVarP(&cacheSize, "cache_size", "", 0, "Enable cache with size items")
 	startCmd.Flags().StringVarP(&cdUID, cdUidFlagName, "", "", "Control D resolver uid")
 	startCmd.Flags().StringVarP(&cdOrg, cdOrgFlagName, "", "", "Control D provision token")

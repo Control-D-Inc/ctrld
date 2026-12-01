@@ -377,6 +377,9 @@ func run(appCallback *AppCallback, stopCh chan struct{}) {
 		return
 	}
 
+	if !validateLogLevelFlag(p.notifyExitToLogServer) {
+		return
+	}
 	processLogAndCacheFlags(v, &cfg)
 
 	// Log config do not have thing to validate, so it's safe to init log here,
@@ -1465,6 +1468,11 @@ func processLogAndCacheFlags(v *viper.Viper, cfg *ctrld.Config) {
 	if logPath != "" {
 		cfg.Service.LogPath = logPath
 	}
+	// A log_level in the config wins over --log-level, so the custom config of
+	// a Control D Endpoint can still turn debug logging on or off.
+	if cfg.Service.LogLevel == "" && logLevelFlag != "" {
+		cfg.Service.LogLevel = logLevelFlag
+	}
 	if logPath != "" && cfg.Service.LogLevel == "" {
 		cfg.Service.LogLevel = "debug"
 	}
@@ -2511,6 +2519,30 @@ func validateCustomHostnameFlag() bool {
 // (INTERCEPT_MODE_INVALID) on the provisioning boundary, so a typo fails with
 // a stable code instead of a bare fatal exit an installer wrapper cannot tell
 // apart from any other crash. An empty mode means the flag was not set.
+// logLevelFlagName is the flag that sets the log level when the config has no
+// log_level.
+const logLevelFlagName = "log-level"
+
+// logLevelFlagUsage is the help text of --log-level.
+const logLevelFlagUsage = `Log level when the config has no log_level: "debug", "info", "notice", "warn", "error", "fatal" or "panic". Unset keeps "debug" for --log and for the internal logs. "-v" and "-vv" win over it`
+
+// validLogLevels are the values of --log-level, the levels that log_level
+// documents.
+var validLogLevels = []string{"debug", "info", "notice", "warn", "error", "fatal", "panic"}
+
+// validateLogLevelFlag reports whether --log-level is empty or valid, and fails
+// provisioning when it is not. A wrong value must stop before the service
+// installs: the service would otherwise run at the level of the config, most
+// often debug, and nothing would show that the value was ignored.
+func validateLogLevelFlag(notify func()) bool {
+	if logLevelFlag == "" || slices.Contains(validLogLevels, logLevelFlag) {
+		return true
+	}
+	msg := fmt.Sprintf("--%s %q is not valid: must be one of %s", logLevelFlagName, logLevelFlag, strings.Join(validLogLevels, ", "))
+	failProvision(newProvisionResult(provisionCodeInvalidFlagCombination, msg, nil, provisionSecrets()...), notify)
+	return false
+}
+
 func validateInterceptModeFlag(mode string) bool {
 	if mode == "" || validInterceptMode(mode) {
 		return true

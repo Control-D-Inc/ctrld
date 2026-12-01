@@ -23,6 +23,7 @@ var (
 	secondaryUpstream string
 	domains           []string
 	logPath           string
+	logLevelFlag      string
 	homedir           string
 	cacheSize         int
 	cfg               ctrld.Config

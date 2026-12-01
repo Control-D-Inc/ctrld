@@ -153,6 +153,10 @@ for bounds, refusal messages, and the native QA release gate.
 ### log_level
 Logging level you wish to enable.
 
+When `log_level` is not set, the `--log-level` flag of `ctrld run` and `ctrld start` sets it. A `log_level` in the config, including the custom config of a Control D Endpoint, wins over the flag. `-v` and `-vv` win over both. With `--log` and neither `log_level` nor `--log-level`, the level is `debug`.
+
+`QUERY` and `REPLY` lines are logged at `info`, so `notice` or a higher level keeps DNS query names out of the log file.
+
  - Type: string
  - Required: no
  - Valid values: `debug`, `info`, `warn`, `notice`, `error`, `fatal`, `panic`

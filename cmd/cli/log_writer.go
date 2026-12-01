@@ -366,10 +366,11 @@ func (p *prog) initInternalLogging(writers []io.Writer) {
 	lw, jlw := p.internalWriters()
 	// If ctrld was run without explicit verbose level,
 	// run the internal logging at debug level, so we could
-	// have enough information for troubleshooting.
+	// have enough information for troubleshooting. --log-level
+	// lowers it, and a log_level in the config wins over the flag.
 	if verbose == 0 {
 		wrapConsoleWritersAtNotice(writers)
-		zerolog.SetGlobalLevel(zerolog.DebugLevel)
+		zerolog.SetGlobalLevel(internalLogLevel(&p.cfg.Service))
 	}
 	writers = append(writers, lw, newJournalLevelWriter(jlw))
 	l := mainLog.Load().Output(newLogOutput(writers...)).With().Logger()
@@ -404,6 +405,22 @@ func (p *prog) applyDebugLogBudget(budget logBudget) {
 	if rf := logPathFile.Load(); rf != nil {
 		rf.setBudget(budget)
 	}
+}
+
+// internalLogLevel returns the level of the internal streams of a run without
+// -v. It is debug unless --log-level is set: then the level is the log_level of
+// the config, which processLogAndCacheFlags filled from the flag when the
+// config had none. Without the flag the internal streams keep debug whatever
+// log_level says, as before the flag existed.
+func internalLogLevel(sc *ctrld.ServiceConfig) zerolog.Level {
+	if logLevelFlag == "" || sc.LogLevel == "" {
+		return zerolog.DebugLevel
+	}
+	level, err := zerolog.ParseLevel(sc.LogLevel)
+	if err != nil {
+		return zerolog.DebugLevel
+	}
+	return level
 }
 
 // wrapConsoleWritersAtNotice holds the console at notice level while the files
