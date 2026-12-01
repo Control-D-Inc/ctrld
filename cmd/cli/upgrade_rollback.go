@@ -157,10 +157,16 @@ func serviceStayedUp(s service.Service, restart func() bool) bool {
 // when either is refused memory, with exit 0, so a running service reads as
 // stopped rather than as an error. A second reading one poll later usually runs
 // after the pressure has passed. A status that cannot be read at all (an error)
-// is not evidence either way. A pending stopped reading is confirmed even past
-// the deadline.
+// is not evidence either way.
+//
+// A stopped reading still unconfirmed at the deadline gets two more polls to be
+// confirmed or cleared. If they cannot read the status either, it counts as a
+// stop: restarting a running service, or rolling back, is recoverable, while
+// reporting success with the service down is the failure this check exists
+// for. Waiting for a confirmation that may never come hung the upgrade.
 func serviceRunsFor(s service.Service, d time.Duration) bool {
 	deadline := time.Now().Add(d)
+	confirmBy := deadline.Add(2 * upgradeSettlePollInterval)
 	stopped := 0
 	for {
 		st, err := s.Status()
@@ -174,8 +180,12 @@ func serviceRunsFor(s service.Service, d time.Duration) bool {
 		default:
 			stopped = 0
 		}
-		if stopped == 0 && !time.Now().Before(deadline) {
+		now := time.Now()
+		if stopped == 0 && !now.Before(deadline) {
 			return true
+		}
+		if stopped > 0 && !now.Before(confirmBy) {
+			return false
 		}
 		time.Sleep(upgradeSettlePollInterval)
 	}

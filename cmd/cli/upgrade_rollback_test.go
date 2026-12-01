@@ -23,6 +23,7 @@ type fakeService struct {
 	statuses   []service.Status // consumed one per Status() call; the last repeats
 	statusErr  error
 	errAt      map[int]bool // Status() call numbers (from 0) that return an error
+	errFrom    int          // if > 0, every Status() call from this number on returns an error
 	calls      int
 	onStopCall func()
 }
@@ -41,7 +42,7 @@ func (f *fakeService) Status() (service.Status, error) {
 	if f.statusErr != nil {
 		return service.StatusUnknown, f.statusErr
 	}
-	if f.errAt[n] {
+	if f.errAt[n] || (f.errFrom > 0 && n >= f.errFrom) {
 		return service.StatusUnknown, errors.New("signal: killed")
 	}
 	if len(f.statuses) == 0 {
@@ -352,6 +353,16 @@ func TestServiceStayedUp(t *testing.T) {
 			wantRestarts: 1,
 		},
 		{
+			// A stop that can never be confirmed must not hang the upgrade. Past
+			// the deadline it counts as a stop, so the service is restarted; the
+			// unreadable status after that is not evidence of a stop.
+			name:         "stopped once, then unreadable forever",
+			svc:          &fakeService{statuses: []service.Status{stopped}, errFrom: 1},
+			restartOK:    true,
+			want:         true,
+			wantRestarts: 1,
+		},
+		{
 			// The status check is itself a process; failing to run it under
 			// memory pressure is not evidence that ctrld stopped.
 			name: "status unreadable",
@@ -362,7 +373,14 @@ func TestServiceStayedUp(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			restarts := 0
-			got := serviceStayedUp(tc.svc, func() bool { restarts++; return tc.restartOK })
+			done := make(chan bool, 1)
+			go func() { done <- serviceStayedUp(tc.svc, func() bool { restarts++; return tc.restartOK }) }()
+			var got bool
+			select {
+			case got = <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("serviceStayedUp did not return")
+			}
 			if got != tc.want {
 				t.Errorf("serviceStayedUp() = %v, want %v", got, tc.want)
 			}
