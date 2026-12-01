@@ -24,7 +24,10 @@ import (
 //   - The network is IPv6-only, without CLAT, and Windows reports no resolver
 //     for it. While the adapter DNS is ctrld's, Windows reports a resolver
 //     learned from a router advertisement (RDNSS) nowhere, and NAT64
-//     discovery (#761) needs that resolver.
+//     discovery (#761) needs that resolver. This reset runs behind the
+//     recovery DNS guard (#772): WFP blocks DNS from every other process
+//     until ctrld's settings are back, so nothing leaks while the adapter
+//     DNS is DHCP.
 //   - ctrld writes a non-loopback adapter DNS address: a machine address with
 //     --rfc1918, or a LAN listener address. Windows then reports it as a
 //     server, it can be the previous network's, and the DHCP lease is not
@@ -41,6 +44,27 @@ var networkChangeProbeFirstWindow = 5 * time.Second
 // Windows does: the macOS #628 flow depends on the reset, and neither macOS
 // nor Linux has been checked in the lab.
 var networkChangeProbeFirstFn = func() bool { return runtime.GOOS == "windows" }
+
+// resolverExposureWindow bounds how long the adapter DNS stays on DHCP while
+// the guarded read waits for Windows to report the network's resolver.
+var resolverExposureWindow = 3 * time.Second
+
+// resolverExposurePoll is the gap between the reads of the guarded exposure.
+var resolverExposurePoll = 100 * time.Millisecond
+
+// recoveryDNSGuardLinger keeps the guard after ctrld's DNS settings are back.
+// Windows retried a lookup to the network's resolver about 1 s after the
+// settings were restored in the ctrld-qa lab (#772), so the guard outlasts
+// that retry.
+var recoveryDNSGuardLinger = 3 * time.Second
+
+// startRecoveryDNSGuardFn installs the recovery DNS guard and returns the
+// function that removes it. A test replaces it.
+var startRecoveryDNSGuardFn = startRecoveryDNSGuard
+
+// recoveryDNSGuardAfterFn runs the removal of the guard after the linger. A
+// test replaces it.
+var recoveryDNSGuardAfterFn = func(d time.Duration, f func()) { time.AfterFunc(d, f) }
 
 // recoveryNetworkClassFn classifies the network for the resolver exposure
 // check. A test replaces it.
@@ -77,9 +101,12 @@ func (p *prog) probeBeforeDNSReset(ctx context.Context, upstreams map[string]*ct
 	_, systemNameservers := initializeOsResolverWithSystemNameserversFn(true, recoveryResolverReason)
 	p.noteOSResolverRead(systemNameservers)
 	if needsResolverExposure(systemNameservers) {
-		journal(mainLog.Load().Info()).
-			Msg("Network-change recovery: IPv6-only network with no reported resolver; setting DNS to DHCP to read it")
-		return "", nil
+		if !p.exposeResolversBehindGuard(ctx) {
+			return "", nil
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, networkChangeProbeFirstWindow)
 	defer cancel()
@@ -123,6 +150,57 @@ func (p *prog) interfaceDNSLoopbackOnly() bool {
 		if ip == nil || !ip.IsLoopback() {
 			return false
 		}
+	}
+	return true
+}
+
+// exposeResolversBehindGuard sets the adapter DNS to DHCP with the recovery
+// DNS guard in place, reads the network's resolvers until Windows reports one
+// or resolverExposureWindow passes, and sets ctrld's DNS settings again. It
+// returns false when the guard could not be installed; the recovery then goes
+// on with the unguarded reset, as before #772.
+func (p *prog) exposeResolversBehindGuard(ctx context.Context) bool {
+	stopGuard, err := startRecoveryDNSGuardFn()
+	if err != nil {
+		journal(mainLog.Load().Warn()).Err(err).
+			Msg("Network-change recovery: IPv6-only network with no reported resolver; could not block DNS from other processes, setting DNS to DHCP to read it")
+		return false
+	}
+	journal(mainLog.Load().Info()).
+		Msg("Network-change recovery: IPv6-only network with no reported resolver; blocking DNS from other processes and setting DNS to DHCP to read it")
+	recoveryResetDNSFn(p, false, false)
+
+	var found []string
+	deadline := time.Now().Add(resolverExposureWindow)
+	for {
+		_, ns := initializeOsResolverWithSystemNameserversFn(true, recoveryResolverReason)
+		p.noteOSResolverRead(ns)
+		if len(ns) > 0 {
+			found = ns
+			break
+		}
+		if ctx.Err() != nil || !time.Now().Before(deadline) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(resolverExposurePoll):
+		}
+	}
+
+	// The settings go back on every path, including a canceled recovery, so
+	// the guard never outlives a DHCP adapter DNS.
+	recoverySetDNSFn(p, nil)
+	recoveryDNSGuardAfterFn(recoveryDNSGuardLinger, func() {
+		stopGuard()
+		mainLog.Load().Debug().Msg("Network-change recovery: removed the recovery DNS guard")
+	})
+	if len(found) == 0 {
+		journal(mainLog.Load().Warn()).Dur("waited", resolverExposureWindow).
+			Msg("Network-change recovery: no resolver reported after setting DNS to DHCP; ctrld's DNS settings are back")
+	} else {
+		journal(mainLog.Load().Info()).Strs("nameservers", found).
+			Msg("Network-change recovery: read the network's resolvers; ctrld's DNS settings are back")
 	}
 	return true
 }

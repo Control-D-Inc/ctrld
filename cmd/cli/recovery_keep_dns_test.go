@@ -100,6 +100,7 @@ func TestNetworkChangeRecoveryResetsDNSWhenUpstreamSilent(t *testing.T) {
 // recovery keeps the reset.
 func TestNetworkChangeRecoveryResetsDNSForUnreportedIPv6Resolver(t *testing.T) {
 	h := newProbeFirstHarness(t)
+	stubRecoveryDNSGuard(t, h, errors.New("no WFP here"))
 	recoveryNetworkClassFn = func() (bool, bool, error) { return false, false, nil }
 	initializeOsResolverWithSystemNameserversFn = func(bool, string) ([]string, []string) {
 		h.record("quick-read")
@@ -243,4 +244,147 @@ func TestInterfaceDNSLoopbackOnly(t *testing.T) {
 	if (&prog{cfg: &ctrld.Config{}}).interfaceDNSLoopbackOnly() {
 		t.Fatal("interfaceDNSLoopbackOnly = true with no listener, want false (keep the reset)")
 	}
+}
+
+// stubRecoveryDNSGuard replaces the WFP guard: it records "guard" and
+// "unguard", or fails with startErr. The removal runs at once instead of after
+// the linger.
+func stubRecoveryDNSGuard(t *testing.T, h *standardRecoveryHarness, startErr error) {
+	t.Helper()
+	oldStart, oldAfter, oldWindow, oldPoll := startRecoveryDNSGuardFn, recoveryDNSGuardAfterFn, resolverExposureWindow, resolverExposurePoll
+	t.Cleanup(func() {
+		startRecoveryDNSGuardFn, recoveryDNSGuardAfterFn, resolverExposureWindow, resolverExposurePoll = oldStart, oldAfter, oldWindow, oldPoll
+	})
+	resolverExposureWindow, resolverExposurePoll = 50*time.Millisecond, time.Millisecond
+	startRecoveryDNSGuardFn = func() (func(), error) {
+		if startErr != nil {
+			return nil, startErr
+		}
+		h.record("guard")
+		return func() { h.record("unguard") }, nil
+	}
+	recoveryDNSGuardAfterFn = func(_ time.Duration, f func()) { f() }
+}
+
+// ipv6OnlyGuardHarness is the probe-first harness on an IPv6-only network
+// without CLAT, where Windows reports the RDNSS resolver only after emptyReads
+// reads with none.
+func ipv6OnlyGuardHarness(t *testing.T, emptyReads int) *standardRecoveryHarness {
+	t.Helper()
+	h := newProbeFirstHarness(t)
+	stubRecoveryDNSGuard(t, h, nil)
+	recoveryNetworkClassFn = func() (bool, bool, error) { return false, false, nil }
+	reads := 0
+	initializeOsResolverWithSystemNameserversFn = func(bool, string) ([]string, []string) {
+		reads++
+		h.record("quick-read")
+		if reads <= emptyReads {
+			return nil, []string{}
+		}
+		return []string{"[fd66:6:6::1]:53"}, []string{"fd66:6:6::1"}
+	}
+	waitForUpstreamRecoveryFn = func(*prog, context.Context, map[string]*ctrld.UpstreamConfig, *recoveryDiagnostic) (string, error) {
+		h.record("probe")
+		return h.recovered, nil
+	}
+	return h
+}
+
+// #772: on an IPv6-only network without CLAT the adapter DNS still goes to
+// DHCP so that Windows reports the RDNSS resolver, but only behind the guard
+// that blocks DNS from other processes, and ctrld's settings are back before
+// the guard is removed. The upstream probe then runs with ctrld's settings in
+// place, and the recovery never takes the unguarded reset.
+func TestNetworkChangeRecoveryGuardsResolverExposure(t *testing.T) {
+	h := ipv6OnlyGuardHarness(t, 2)
+
+	h.prog.handleRecovery(RecoveryReasonNetworkChange)
+
+	events := h.snapshot()
+	want := []string{"quick-read", "guard", "reset", "quick-read", "quick-read", "setDNS", "unguard", "probe"}
+	if !slices.Equal(events[:min(len(want), len(events))], want) {
+		t.Fatalf("events = %v, want %v first", events, want)
+	}
+	if n := countEvent(events, "reset"); n != 1 {
+		t.Fatalf("events = %v: %d resets, want only the guarded one", events, n)
+	}
+	if h.prog.recoveryRunning.Load() {
+		t.Fatal("recovery still running after completion")
+	}
+}
+
+// When Windows reports no resolver within the window, ctrld's settings still
+// come back before the guard goes, and the recovery goes on to the probe.
+func TestNetworkChangeRecoveryGuardRestoresDNSWithoutResolver(t *testing.T) {
+	h := ipv6OnlyGuardHarness(t, 1<<30)
+
+	h.prog.handleRecovery(RecoveryReasonNetworkChange)
+
+	events := h.snapshot()
+	set, unguard, probe := slices.Index(events, "setDNS"), slices.Index(events, "unguard"), slices.Index(events, "probe")
+	if set < 0 || unguard < set || probe < unguard {
+		t.Fatalf("events = %v: want setDNS, then unguard, then the probe", events)
+	}
+	if n := countEvent(events, "reset"); n != 1 {
+		t.Fatalf("events = %v: %d resets, want only the guarded one", events, n)
+	}
+}
+
+// A recovery canceled during the guarded read still sets ctrld's DNS settings
+// again before it removes the guard: the guard never outlives a DHCP adapter
+// DNS, and the adapter is never left on DHCP without it.
+func TestNetworkChangeRecoveryGuardCanceled(t *testing.T) {
+	h := ipv6OnlyGuardHarness(t, 1<<30)
+	resolverExposureWindow = time.Minute
+	reads := 0
+	initializeOsResolverWithSystemNameserversFn = func(bool, string) ([]string, []string) {
+		reads++
+		h.record("quick-read")
+		if reads == 3 {
+			h.prog.recoveryCancelMu.Lock()
+			cancel := h.prog.recoveryCancel
+			h.prog.recoveryCancelMu.Unlock()
+			cancel()
+		}
+		return nil, []string{}
+	}
+
+	h.prog.handleRecovery(RecoveryReasonNetworkChange)
+
+	events := h.snapshot()
+	reset, set, unguard := slices.Index(events, "reset"), slices.Index(events, "setDNS"), slices.Index(events, "unguard")
+	if reset < 0 || set < reset || unguard < set {
+		t.Fatalf("events = %v: want reset, then setDNS, then unguard", events)
+	}
+	if slices.Contains(events, "probe") {
+		t.Fatalf("events = %v: a canceled recovery probed the upstream", events)
+	}
+}
+
+// Without the guard, the recovery keeps the earlier behavior: an unguarded
+// reset that exposes the resolver for NAT64 discovery.
+func TestNetworkChangeRecoveryGuardUnavailable(t *testing.T) {
+	h := ipv6OnlyGuardHarness(t, 1<<30)
+	stubRecoveryDNSGuard(t, h, errors.New("FwpmEngineOpen0 failed"))
+
+	h.prog.handleRecovery(RecoveryReasonNetworkChange)
+
+	events := h.snapshot()
+	reset, probe := slices.Index(events, "reset"), slices.Index(events, "probe")
+	if reset < 0 || probe < reset {
+		t.Fatalf("events = %v: want the unguarded reset before the probe", events)
+	}
+	if slices.Contains(events, "guard") {
+		t.Fatalf("events = %v: guard recorded although it failed", events)
+	}
+}
+
+func countEvent(events []string, event string) int {
+	n := 0
+	for _, e := range events {
+		if e == event {
+			n++
+		}
+	}
+	return n
 }
