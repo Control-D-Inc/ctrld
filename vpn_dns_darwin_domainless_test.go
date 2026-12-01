@@ -5,6 +5,7 @@ package ctrld
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -114,13 +115,17 @@ func TestParseScutilOutputSkipsDomainlessLocalResolver(t *testing.T) {
 	}
 }
 
-// Scoped and Supplemental entries without domains are not the system's main
-// resolver, so they are never treated as domain-less VPN DNS.
-func TestParseScutilOutputSkipsScopedAndSupplementalDomainless(t *testing.T) {
-	useRouteInterfaces(t, map[string]string{"10.20.0.53": "utun4"})
+// Scoped entries, and domain-less entries after the first one, are not the
+// system's default resolver, so they are never treated as domain-less VPN DNS.
+func TestParseScutilOutputSkipsScopedAndLaterDomainless(t *testing.T) {
+	useRouteInterfaces(t, map[string]string{"10.20.0.53": "utun4", "172.20.10.1": "en0"})
 	out := `DNS configuration
 
 resolver #1
+  nameserver[0] : 172.20.10.1
+  flags    : Request A records
+
+resolver #2
   nameserver[0] : 10.20.0.53
   flags    : Supplemental, Request A records
 
@@ -133,6 +138,126 @@ resolver #1
 `
 	if configs := parseScutilOutput(context.Background(), out); len(configs) != 0 {
 		t.Errorf("got %+v, want no VPN DNS configs", configs)
+	}
+}
+
+// Shape of the macOS lab (ctrld-qa macos-vpn-domainless-dns-split-horizon) on
+// home Wi-Fi: the VPN's DNS servers are the default resolver, registered with
+// an empty match domain (flag Supplemental), and macOS keeps the home router's
+// DHCP search domain "lan" on it. The home router's resolver is scoped to en0
+// with the same search domain.
+const scutilDomainlessVPNHomeSearchDomainFixture = `DNS configuration
+
+resolver #1
+  search domain[0] : lan
+  nameserver[0] : 10.67.0.1
+  nameserver[1] : 10.67.0.9
+  flags    : Supplemental, Request A records
+  reach    : 0x00000002 (Reachable)
+  order    : 101400
+
+resolver #2
+  nameserver[0] : 192.168.77.1
+  if_index : 6 (en0)
+  flags    : Request A records
+  reach    : 0x00020002 (Reachable,Directly Reachable Address)
+  order    : 200000
+
+resolver #3
+  domain   : local
+  options  : mdns
+  timeout  : 5
+  flags    : Request A records
+  reach    : 0x00000000 (Not Reachable)
+  order    : 300000
+
+DNS configuration (for scoped queries)
+
+resolver #1
+  search domain[0] : lan
+  nameserver[0] : 192.168.77.1
+  if_index : 6 (en0)
+  flags    : Scoped, Request A records
+  reach    : 0x00020002 (Reachable,Directly Reachable Address)
+
+resolver #2
+  nameserver[0] : 10.67.0.1
+  nameserver[1] : 10.67.0.9
+  if_index : 11 (utun4)
+  flags    : Scoped, Request A records
+  reach    : 0x00000002 (Reachable)
+`
+
+// The search domain the home network handed out does not make the VPN's
+// default resolver a split-DNS resolver for "lan": it is domain-less VPN DNS.
+func TestParseScutilOutputDomainlessVPNKeepsHomeSearchDomainOut(t *testing.T) {
+	useRouteInterfaces(t, map[string]string{"10.67.0.1": "utun4", "192.168.77.1": "en0"})
+
+	configs := parseScutilOutput(context.Background(), scutilDomainlessVPNHomeSearchDomainFixture)
+	var vpn []VPNDNSConfig
+	for _, c := range configs {
+		if c.InterfaceName == "utun4" && !c.Scoped {
+			vpn = append(vpn, c)
+		}
+	}
+	if len(vpn) != 1 {
+		t.Fatalf("got %d non-scoped utun4 configs, want 1: %+v", len(vpn), configs)
+	}
+	c := vpn[0]
+	if !slices.Equal(c.Servers, []string{"10.67.0.1", "10.67.0.9"}) || len(c.Domains) != 0 || !c.IsExitMode {
+		t.Errorf("config = %+v, want [10.67.0.1 10.67.0.9] with no domains, exit mode", c)
+	}
+	// "lan" stays with the home router's scoped resolver.
+	for _, c := range configs {
+		if slices.Contains(c.Domains, "lan") && c.InterfaceName != "en0" {
+			t.Errorf("lan routed to %s %v, want only the home router on en0", c.InterfaceName, c.Servers)
+		}
+	}
+}
+
+// A search domain the VPN pushed itself (not one the local network handed
+// out) keeps the entry an ordinary split-DNS resolver for that domain.
+func TestParseScutilOutputVPNSearchDomainStaysSplit(t *testing.T) {
+	useRouteInterfaces(t, map[string]string{"10.67.0.1": "utun4", "192.168.77.1": "en0"})
+	out := strings.Replace(scutilDomainlessVPNHomeSearchDomainFixture,
+		"  search domain[0] : lan\n  nameserver[0] : 10.67.0.1",
+		"  search domain[0] : corp.example\n  search domain[1] : lan\n  nameserver[0] : 10.67.0.1", 1)
+
+	for _, c := range parseScutilOutput(context.Background(), out) {
+		if c.InterfaceName == "utun4" && !c.Scoped {
+			if !slices.Equal(c.Domains, []string{"corp.example", "lan"}) {
+				t.Errorf("utun4 domains = %v, want the split-DNS domains [corp.example lan]", c.Domains)
+			}
+			return
+		}
+	}
+	t.Fatalf("no utun4 config")
+}
+
+// The home router's search domain on its own default resolver (no VPN) is not
+// VPN DNS.
+func TestParseScutilOutputSkipsLocalResolverWithSearchDomain(t *testing.T) {
+	useRouteInterfaces(t, map[string]string{"192.168.77.1": "en0"})
+	out := `DNS configuration
+
+resolver #1
+  search domain[0] : lan
+  nameserver[0] : 192.168.77.1
+  if_index : 6 (en0)
+  flags    : Request A records
+
+DNS configuration (for scoped queries)
+
+resolver #1
+  search domain[0] : lan
+  nameserver[0] : 192.168.77.1
+  if_index : 6 (en0)
+  flags    : Scoped, Request A records
+`
+	for _, c := range parseScutilOutput(context.Background(), out) {
+		if c.InterfaceName != "en0" || len(c.Domains) == 0 {
+			t.Errorf("got %+v, want only en0 split-DNS entries for lan", c)
+		}
 	}
 }
 

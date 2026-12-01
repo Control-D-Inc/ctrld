@@ -72,6 +72,7 @@ func parseScutilOutput(ctx context.Context, output string) []VPNDNSConfig {
 			domain := strings.TrimSpace(match[1])
 			if domain != "" {
 				currentResolver.Domains = append(currentResolver.Domains, domain)
+				currentResolver.SearchDomains = append(currentResolver.SearchDomains, domain)
 			}
 			continue
 		}
@@ -81,6 +82,7 @@ func parseScutilOutput(ctx context.Context, output string) []VPNDNSConfig {
 			domain := strings.TrimSpace(match[1])
 			if domain != "" {
 				currentResolver.Domains = append(currentResolver.Domains, domain)
+				currentResolver.MatchDomains = append(currentResolver.MatchDomains, domain)
 			}
 			continue
 		}
@@ -110,16 +112,14 @@ func parseScutilOutput(ctx context.Context, output string) []VPNDNSConfig {
 		allResolvers = append(allResolvers, *currentResolver)
 	}
 
+	localSearchDomains := localNetworkSearchDomains(ctx, allResolvers)
 	for _, resolver := range allResolvers {
-		split := isSplitDNSResolver(ctx, &resolver)
-		var ifaceName string
-		if split {
-			ifaceName = resolverInterface(ctx, &resolver)
-		} else {
-			var ok bool
-			if ifaceName, ok = domainlessTunnelResolver(ctx, &resolver); !ok {
+		ifaceName, domainless := defaultTunnelResolver(ctx, &resolver, localSearchDomains)
+		if !domainless {
+			if !isSplitDNSResolver(ctx, &resolver) {
 				continue
 			}
+			ifaceName = resolverInterface(ctx, &resolver)
 		}
 
 		config := VPNDNSConfig{
@@ -127,6 +127,14 @@ func parseScutilOutput(ctx context.Context, output string) []VPNDNSConfig {
 			Servers:       resolver.Servers,
 			Domains:       resolver.Domains,
 			Scoped:        resolver.Scoped(),
+		}
+		if domainless {
+			// The VPN named no domains of its own; the search domains it
+			// carries came from the local network.
+			config.Domains = nil
+			// This is the system's default resolver, so the VPN carries
+			// every lookup and its interface must stay intercepted.
+			config.IsExitMode = true
 		}
 
 		vpnConfigs = append(vpnConfigs, config)
@@ -186,34 +194,67 @@ func resolverInterface(ctx context.Context, resolver *resolverInfo) string {
 // routeInterfaceForIP is resolveInterfaceForIP, replaceable in tests.
 var routeInterfaceForIP = resolveInterfaceForIP
 
-// domainlessTunnelResolver reports whether a resolver entry with no domains
-// carries a VPN's DNS servers, and returns its interface.
+// defaultTunnelResolver reports whether a resolver entry is the system's
+// default resolver set by a VPN that names no DNS domains of its own, and
+// returns its interface.
 //
 // Some VPN clients (GlobalProtect is the field case) set their DNS servers as
-// the system's main resolver without naming any domains. ctrld cannot route by
-// suffix to such a resolver, but it must still know these servers belong to the
-// VPN: otherwise the OS resolver treats them like the local network's DNS, and
-// a home router or hotspot that answers first wins for internal names that also
-// exist publicly. Windows keeps these servers as domain-less VPN DNS; this is
-// the macOS equivalent.
+// the system's default resolver without naming any domains. ctrld cannot route
+// by suffix to such a resolver, but it must still know these servers belong to
+// the VPN: otherwise the OS resolver treats them like the local network's DNS,
+// and a home router or hotspot that answers first wins for internal names that
+// also exist publicly. Windows keeps these servers as domain-less VPN DNS; this
+// is the macOS equivalent.
 //
-// Only a main-section entry whose servers route through a tunnel interface
-// qualifies. Scoped and Supplemental entries are skipped, and so is the local
-// network's own resolver, which also has no domains but routes over a physical
-// interface.
-func domainlessTunnelResolver(ctx context.Context, resolver *resolverInfo) (string, bool) {
-	if len(resolver.Servers) == 0 || len(resolver.Domains) != 0 ||
-		resolver.Scoped() || strings.Contains(resolver.Flags, "Supplemental") {
+// The default resolver is the first entry of the main section, and it has no
+// match domain ("domain : x"). It qualifies when its servers route through a
+// tunnel interface and every search domain it lists is one the local network
+// handed out (localSearchDomains): macOS keeps the Wi-Fi network's DHCP search
+// domain, such as "lan" from a home router, on the default resolver after the
+// VPN takes it over. A search domain the VPN pushed itself makes the entry an
+// ordinary split-DNS resolver instead. The Supplemental flag is not checked:
+// macOS sets it on a default resolver a VPN registers with an empty match
+// domain, and still uses that resolver for every lookup (/etc/resolv.conf).
+//
+// Scoped entries, later main-section entries, and the local network's own
+// resolver (routed over a physical interface) never qualify.
+func defaultTunnelResolver(ctx context.Context, resolver *resolverInfo, localSearchDomains map[string]bool) (string, bool) {
+	if resolver.Number != 1 || resolver.Scoped() || len(resolver.Servers) == 0 || len(resolver.MatchDomains) != 0 {
 		return "", false
+	}
+	for _, d := range resolver.SearchDomains {
+		if !localSearchDomains[normalizeSearchDomain(d)] {
+			return "", false
+		}
 	}
 	ifaceName := resolverInterface(ctx, resolver)
 	if !isTunnelInterfaceName(ifaceName) {
 		return "", false
 	}
 	logger := *ProxyLogger.Load()
-	Log(ctx, logger.Debug(), "Resolver #%d: domain-less VPN DNS resolver — interface: %q, servers: %v",
-		resolver.Number, ifaceName, resolver.Servers)
+	Log(ctx, logger.Debug(), "Resolver #%d: domain-less VPN DNS resolver — interface: %q, servers: %v, local network search domains: %v",
+		resolver.Number, ifaceName, resolver.Servers, resolver.SearchDomains)
 	return ifaceName, true
+}
+
+// localNetworkSearchDomains returns the search domains of the scoped resolvers
+// on physical interfaces: the domains the local network handed out.
+func localNetworkSearchDomains(ctx context.Context, resolvers []resolverInfo) map[string]bool {
+	domains := make(map[string]bool)
+	for i := range resolvers {
+		r := &resolvers[i]
+		if !r.Scoped() || r.InterfaceName == "" || isTunnelInterfaceName(r.InterfaceName) {
+			continue
+		}
+		for _, d := range r.SearchDomains {
+			domains[normalizeSearchDomain(d)] = true
+		}
+	}
+	return domains
+}
+
+func normalizeSearchDomain(d string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(d), "."))
 }
 
 // isTunnelInterfaceName reports whether name is a macOS tunnel interface:
@@ -262,8 +303,10 @@ type resolverInfo struct {
 	Number        int
 	InterfaceName string
 	Servers       []string
-	Domains       []string
-	Flags         string // Raw flags line (e.g., "Supplemental, Request A records")
+	Domains       []string // SearchDomains and MatchDomains, in scutil order
+	SearchDomains []string // "search domain[n] : x"
+	MatchDomains  []string // "domain : x"
+	Flags         string   // Raw flags line (e.g., "Supplemental, Request A records")
 }
 
 // Scoped reports whether macOS uses this resolver only for lookups bound to
