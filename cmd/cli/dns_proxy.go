@@ -1155,6 +1155,12 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 		return dnsResolver.Resolve(resolveCtx, msg)
 	}
 	resolve := func(upstream string, upstreamConfig *ctrld.UpstreamConfig, msg *dns.Msg) *dns.Msg {
+		// See os_resolver_stale.go. Not a failure of the OS resolver, so the
+		// monitor does not count it.
+		if upstream == upstreamOS && p.holdStaleOSResolver() {
+			ctrld.Log(ctx, mainLog.Load().Debug(), "OS resolver nameservers predate the network change; not sending the query to them")
+			return nil
+		}
 		if upstreamConfig.UpstreamSendClientInfo() && req.ci != nil {
 			ctrld.Log(ctx, mainLog.Load().Debug(), "including client info with the request")
 			ctx = context.WithValue(ctx, ctrld.ClientInfoCtxKey{}, req.ci)
@@ -2426,6 +2432,7 @@ func (p *prog) handleNetworkChange(delta *networkChangeDelta, isMajorChange bool
 	logInterfaceChanges(transitionID, changes)
 
 	p.handleDNS64NetworkChange(delta, isMajorChange)
+	p.markOSResolverStaleOnLoss(delta)
 	validIfaces := networkChangeValidInterfacesFn()
 
 	activeInterfaceExists := false

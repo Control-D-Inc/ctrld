@@ -157,3 +157,60 @@ func waitDNS64(t *testing.T, cond func() bool) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+// #772: in Windows Standard mode the OS resolver can still hold the previous
+// network's nameservers after the move. Discovery must not send ipv4only.arpa
+// to them; it retries within dns64DiscoverRetryInterval instead, and goes out
+// once a read has found the new network's nameservers.
+func TestNAT64DiscoveryWaitsForFreshOSResolver(t *testing.T) {
+	old, oldHold := dns64NetworkClassFn, staleOSResolverHoldFn
+	dns64NetworkClassFn = func() (bool, bool, error) { return false, false, nil }
+	staleOSResolverHoldFn = func() bool { return true }
+	t.Cleanup(func() { dns64NetworkClassFn, staleOSResolverHoldFn = old, oldHold })
+
+	var calls atomic.Int32
+	oldResolve := dns64DiscoverResolveFn
+	dns64DiscoverResolveFn = func(_ context.Context, msg *dns.Msg) (*dns.Msg, error) {
+		calls.Add(1)
+		r := new(dns.Msg)
+		r.SetReply(msg)
+		r.Answer = []dns.RR{&dns.AAAA{
+			Hdr:  dns.RR_Header{Name: dns64WellKnownName, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 60},
+			AAAA: net.ParseIP("64:ff9b::c000:aa"),
+		}}
+		return r, nil
+	}
+	t.Cleanup(func() { dns64DiscoverResolveFn = oldResolve })
+
+	p := &prog{}
+	p.markOSResolverStale()
+	p.dns64Active()
+	waitDNS64(t, func() bool {
+		p.dns64.mu.Lock()
+		defer p.dns64.mu.Unlock()
+		return !p.dns64.discovering
+	})
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("discovery sent %d queries to the stale OS resolver", n)
+	}
+	p.dns64.mu.Lock()
+	wait := dns64RecheckInterval - time.Since(p.dns64.checkedAt)
+	p.dns64.mu.Unlock()
+	if wait > dns64DiscoverRetryInterval {
+		t.Fatalf("next discovery is %s away, want at most %s", wait, dns64DiscoverRetryInterval)
+	}
+
+	p.noteOSResolverRead([]string{"fd66:6:6::1"})
+	p.dns64.mu.Lock()
+	p.dns64.checkedAt = time.Now().Add(-dns64RecheckInterval)
+	p.dns64.mu.Unlock()
+	p.dns64Active()
+	waitDNS64(t, func() bool {
+		p.dns64.mu.Lock()
+		defer p.dns64.mu.Unlock()
+		return p.dns64.active
+	})
+	if calls.Load() != 1 {
+		t.Fatalf("discovery queries after the fresh read = %d, want 1", calls.Load())
+	}
+}

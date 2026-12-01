@@ -545,6 +545,14 @@ func (p *prog) discoverNAT64Prefix(generation uint64) {
 	ctx, cancel := context.WithTimeout(context.Background(), dns64DiscoverTimeout)
 	defer cancel()
 
+	// The query goes to the OS resolver. Its nameservers can still be the
+	// previous network's (os_resolver_stale.go); retry once a read finds the
+	// new ones.
+	if p.holdStaleOSResolver() {
+		mainLog.Load().Debug().Msg("dns64: OS resolver nameservers predate the network change; retrying NAT64 prefix discovery later")
+		p.retryNAT64Discovery(generation)
+		return
+	}
 	msg := new(dns.Msg)
 	msg.SetQuestion(dns64WellKnownName, dns.TypeAAAA)
 	answer, err := dns64DiscoverResolveFn(ctx, msg)

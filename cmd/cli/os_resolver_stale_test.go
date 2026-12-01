@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"tailscale.com/net/netmon"
 
 	"github.com/Control-D-Inc/ctrld"
 )
@@ -170,5 +171,124 @@ func TestStaleOSResolverHoldsNAT64Discovery(t *testing.T) {
 				t.Fatalf("answer = %v, want rcode %s", res.answer, dns.RcodeToString[tc.wantRcode])
 			}
 		})
+	}
+}
+
+// #772: in Windows Standard mode the adapter DNS stays ctrld's through a
+// network change, so the OS resolver keeps the previous network's nameservers
+// until a read finds the new ones. A LAN name such as wpad.lan went to them in
+// plaintext on the new network. While they are stale, no query reaches them;
+// once a read finds the new ones, queries go out again.
+func TestStaleOSResolverSendsNothingToPreviousNetwork(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		hold     bool
+		stale    bool
+		wantSent bool
+	}{
+		{"Windows Standard, stale", true, true, false},
+		{"Windows Standard, fresh", true, false, true},
+		{"other platforms or intercept, stale", false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			captureDebugMainLog(t)
+			cfg := &ctrld.Config{Upstream: map[string]*ctrld.UpstreamConfig{
+				"0": {Name: "control d", Type: ctrld.ResolverTypeDOH, Endpoint: "https://192.0.2.1/dns-query", Timeout: 100},
+			}}
+			p := &prog{cfg: cfg, um: newUpstreamMonitor(cfg)}
+			p.um.after = func(time.Duration, func()) {}
+			p.lanLoopGuard = newLoopGuard()
+			p.ptrLoopGuard = newLoopGuard()
+			t.Cleanup(func() { p.querySampler.closeExpired(time.Now().Add(querySampleWindow)) })
+			oldResolver, oldRecovery, oldHold := newResolverFn, queryRecoveryFn, staleOSResolverHoldFn
+			t.Cleanup(func() { newResolverFn, queryRecoveryFn, staleOSResolverHoldFn = oldResolver, oldRecovery, oldHold })
+			staleOSResolverHoldFn = func() bool { return tc.hold }
+			sent := 0
+			newResolverFn = func(uc *ctrld.UpstreamConfig) (ctrld.Resolver, error) {
+				if uc.Name == osUpstreamConfig.Name {
+					sent++
+				}
+				return staleTestResolver{os: uc.Name == osUpstreamConfig.Name, osAnswers: true}, nil
+			}
+			queryRecoveryFn = func(*prog, RecoveryReason) {}
+			if tc.stale {
+				p.markOSResolverStale()
+			}
+			msg := new(dns.Msg)
+			msg.SetQuestion("wpad.lan.", dns.TypeA)
+
+			res := p.proxy(context.Background(), &proxyRequest{msg: msg, ufr: &upstreamForResult{
+				upstreams: []string{upstreamOS}, srcAddr: "127.0.0.1:5353",
+			}})
+
+			if got := sent > 0; got != tc.wantSent {
+				t.Fatalf("OS resolver queries sent = %d, want sent = %v", sent, tc.wantSent)
+			}
+			if !tc.wantSent && (res.answer == nil || res.answer.Rcode != dns.RcodeServerFailure) {
+				t.Fatalf("answer = %v, want SERVFAIL", res.answer)
+			}
+			if !tc.wantSent && p.upstreamMonitorNow().isDown(upstreamOS) {
+				t.Fatal("a held query counted as an OS resolver failure")
+			}
+		})
+	}
+}
+
+// The link going down is an ignored network change, and the change that
+// brings the new network can come many seconds later. In the lab wpad.lan
+// went to the previous network's resolver in that gap, so losing an address
+// family already marks the OS resolver stale.
+func TestMarkOSResolverStaleOnLoss(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	oldNow, oldHold := networkEventsNowFn, staleOSResolverHoldFn
+	t.Cleanup(func() { networkEventsNowFn, staleOSResolverHoldFn = oldNow, oldHold })
+	networkEventsNowFn = func() time.Time { return now }
+	for _, tc := range []struct {
+		name              string
+		hold              bool
+		v4Before, v4After bool
+		v6Before, v6After bool
+		wantStale         bool
+	}{
+		{"IPv4 lost", true, true, false, false, false, true},
+		{"IPv6 lost", true, false, false, true, false, true},
+		{"IPv4 gained", true, false, true, false, false, false},
+		{"nothing lost", true, true, true, true, true, false},
+		{"IPv4 lost, no hold", false, true, false, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			staleOSResolverHoldFn = func() bool { return tc.hold }
+			p := &prog{}
+			p.markOSResolverStaleOnLoss(&networkChangeDelta{
+				Old: &netmon.State{HaveV4: tc.v4Before, HaveV6: tc.v6Before},
+				New: &netmon.State{HaveV4: tc.v4After, HaveV6: tc.v6After},
+			})
+			if got := p.osResolverStale(); got != tc.wantStale {
+				t.Fatalf("stale = %v, want %v", got, tc.wantStale)
+			}
+		})
+	}
+}
+
+// The lab's sequence (#772): the home link goes down while it still holds its
+// IPv4 address, which handleNetworkChange ignores. That ignored change must
+// already mark the OS resolver stale.
+func TestIgnoredLinkDownMarksOSResolverStale(t *testing.T) {
+	h := newNetworkEventsHarness(t, "Ethernet")
+	dnsIntercept = false // restored by the harness
+	oldHold := staleOSResolverHoldFn
+	t.Cleanup(func() { staleOSResolverHoldFn = oldHold })
+	staleOSResolverHoldFn = func() bool { return true }
+	before := orderTestState("Ethernet", "", map[string][]string{"Ethernet": {"192.168.77.125/24"}}, nil)
+	after := orderTestState("Ethernet", "", map[string][]string{"Ethernet": {"192.168.77.125/24"}}, map[string]bool{"Ethernet": true})
+	after.HaveV4 = false
+
+	h.handle(before, after, false)
+
+	if h.reconciled != 0 {
+		t.Fatalf("the link-down change was accepted (%d reconciles), want it ignored", h.reconciled)
+	}
+	if !h.prog.osResolverStale() {
+		t.Fatal("the OS resolver is not stale after the link went down")
 	}
 }
