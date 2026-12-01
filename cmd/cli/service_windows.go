@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -128,7 +129,20 @@ func openLogFile(path string, mode int) (*os.File, error) {
 
 	shareMode := uint32(syscall.FILE_SHARE_READ | syscall.FILE_SHARE_WRITE | syscall.FILE_SHARE_DELETE)
 
+	// A new file gets its own access list in place of the one of its folder.
+	// Windows uses it only when the file does not exist yet, so a file that
+	// is there already needs restrictLogFile.
 	var sa *syscall.SecurityAttributes
+	if mode&os.O_CREATE != 0 {
+		sd, err := logFileSecurityDescriptor()
+		if err != nil {
+			return nil, &os.PathError{Path: path, Op: "open", Err: err}
+		}
+		sa = &syscall.SecurityAttributes{
+			Length:             uint32(unsafe.Sizeof(syscall.SecurityAttributes{})),
+			SecurityDescriptor: uintptr(unsafe.Pointer(sd)),
+		}
+	}
 
 	var createMode uint32
 	switch {
@@ -149,7 +163,57 @@ func openLogFile(path string, mode int) (*os.File, error) {
 		return nil, &os.PathError{Path: path, Op: "open", Err: err}
 	}
 
-	return os.NewFile(uintptr(handle), path), nil
+	f := os.NewFile(uintptr(handle), path)
+	if sa != nil {
+		// CreateFile reads the descriptor while the call runs, so it must stay
+		// alive until here.
+		runtime.KeepAlive(sa)
+	}
+	return f, nil
+}
+
+// logFileSecurityDescriptor returns the access list of a log file: full access
+// for SYSTEM, for Administrators, and for the user that runs ctrld. The list
+// is protected, so the file takes no entry from its folder. The log files hold
+// DNS query names, and the folder of a Control D Utility install lets every
+// local user read the files in it.
+var logFileSecurityDescriptor = sync.OnceValues(func() (*windows.SECURITY_DESCRIPTOR, error) {
+	return windows.SecurityDescriptorFromString(logFileSDDL())
+})
+
+// logFileSDDL returns the access list of logFileSecurityDescriptor in SDDL.
+func logFileSDDL() string {
+	sddl := "D:P(A;;FA;;;SY)(A;;FA;;;BA)"
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return sddl
+	}
+	if sid := user.User.Sid; !sid.IsWellKnown(windows.WinLocalSystemSid) {
+		// A foreground run by a user that is not elevated must still open the
+		// files that it created.
+		sddl += "(A;;FA;;;" + sid.String() + ")"
+	}
+	return sddl
+}
+
+// restrictLogFile puts the access list of logFileSecurityDescriptor on a log
+// file that exists already. An earlier version left files that took the
+// access list of their folder, and a rename keeps the access list of a file.
+func restrictLogFile(path string) error {
+	sd, err := logFileSecurityDescriptor()
+	if err != nil {
+		return err
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	return windows.SetNamedSecurityInfo(
+		path,
+		windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil, nil, dacl, nil,
+	)
 }
 
 const processEntrySize = uint32(unsafe.Sizeof(windows.ProcessEntry32{}))
