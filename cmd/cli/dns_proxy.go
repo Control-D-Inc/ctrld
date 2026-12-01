@@ -1015,6 +1015,8 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 		}
 	}
 
+	// vpnRouteUnreachable: see vpn_route_outage.go.
+	vpnRouteUnreachable := false
 	// VPN DNS split routing (only in dns-intercept mode).
 	//
 	// An Internal Domain with explicit resolvers is skipped here: the
@@ -1071,6 +1073,7 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 			}
 
 			ctrld.Log(ctx, mainLog.Load().Debug(), "All VPN DNS servers failed, falling back to normal upstreams")
+			vpnRouteUnreachable = gotTransportFailure && holdVPNRouteNegativeFn()
 		}
 	}
 
@@ -1290,6 +1293,10 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 				}
 			}
 
+			if vpnRouteUnreachable && isNegativeAnswer(answer) {
+				return p.holdVPNRouteNegative(ctx, req, upstreams, upstreams[n], answer)
+			}
+
 			// set compression, as it is not set by default when unpacking
 			answer.Compress = true
 
@@ -1424,6 +1431,9 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 				ctrld.Log(ctx, mainLog.Load().Debug(), "active directory domain lookup, skipping public DNS")
 			}
 			answer := resolve(upstreamOS, osUpstreamConfig, req.msg)
+			if answer != nil && vpnRouteUnreachable && isNegativeAnswer(answer) {
+				return p.holdVPNRouteNegative(ctx, req, upstreams, upstreamOS, answer)
+			}
 			if answer != nil {
 				ctrld.Log(ctx, mainLog.Load().Debug(), "OS resolver retry query successful")
 				res.answer = answer
@@ -1443,6 +1453,10 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 		p.countFailedClientQuery(upstreams)
 		res.drop = true
 		return res
+	}
+
+	if vpnRouteUnreachable {
+		return p.holdVPNRouteNegative(ctx, req, upstreams, "", nil)
 	}
 
 	p.countFailedClientQuery(upstreams)
