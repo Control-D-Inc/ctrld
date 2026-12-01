@@ -111,34 +111,28 @@ func parseScutilOutput(ctx context.Context, output string) []VPNDNSConfig {
 	}
 
 	for _, resolver := range allResolvers {
-		if isSplitDNSResolver(ctx, &resolver) {
-			ifaceName := resolver.InterfaceName
-
-			// When scutil doesn't provide if_index (common with Tailscale MagicDNS
-			// per-domain resolvers), look up the outbound interface from the routing
-			// table. This is needed for interface-scoped pf exemptions — without the
-			// interface name, we can't generate rules that let the VPN's Network
-			// Extension handle DNS queries from all processes.
-			if ifaceName == "" && len(resolver.Servers) > 0 {
-				if routeIface := resolveInterfaceForIP(ctx, resolver.Servers[0]); routeIface != "" {
-					ifaceName = routeIface
-					Log(ctx, logger.Debug(), "Resolver #%d: resolved interface %q from routing table for %s",
-						resolver.Number, routeIface, resolver.Servers[0])
-				}
+		split := isSplitDNSResolver(ctx, &resolver)
+		var ifaceName string
+		if split {
+			ifaceName = resolverInterface(ctx, &resolver)
+		} else {
+			var ok bool
+			if ifaceName, ok = domainlessTunnelResolver(ctx, &resolver); !ok {
+				continue
 			}
-
-			config := VPNDNSConfig{
-				InterfaceName: ifaceName,
-				Servers:       resolver.Servers,
-				Domains:       resolver.Domains,
-				Scoped:        resolver.Scoped(),
-			}
-
-			vpnConfigs = append(vpnConfigs, config)
-
-			Log(ctx, logger.Debug(), "Found VPN DNS config - Interface: %s, Servers: %v, Domains: %v",
-				config.InterfaceName, config.Servers, config.Domains)
 		}
+
+		config := VPNDNSConfig{
+			InterfaceName: ifaceName,
+			Servers:       resolver.Servers,
+			Domains:       resolver.Domains,
+			Scoped:        resolver.Scoped(),
+		}
+
+		vpnConfigs = append(vpnConfigs, config)
+
+		Log(ctx, logger.Debug(), "Found VPN DNS config - Interface: %s, Servers: %v, Domains: %v",
+			config.InterfaceName, config.Servers, config.Domains)
 	}
 
 	// Detect exit mode: if a VPN DNS server IP also appears as the system's default
@@ -168,6 +162,70 @@ func parseScutilOutput(ctx context.Context, output string) []VPNDNSConfig {
 
 	Log(ctx, logger.Debug(), "VPN DNS discovery completed: found %d VPN interfaces", len(vpnConfigs))
 	return vpnConfigs
+}
+
+// resolverInterface returns the interface a resolver entry belongs to. When
+// scutil doesn't provide if_index (common with Tailscale MagicDNS per-domain
+// resolvers, and with VPN clients such as GlobalProtect that register their DNS
+// without an interface), it looks up the outbound interface from the routing
+// table. This is needed for interface-scoped pf exemptions, and to tell a VPN's
+// resolver from the local network's.
+func resolverInterface(ctx context.Context, resolver *resolverInfo) string {
+	if resolver.InterfaceName != "" || len(resolver.Servers) == 0 {
+		return resolver.InterfaceName
+	}
+	logger := *ProxyLogger.Load()
+	ifaceName := routeInterfaceForIP(ctx, resolver.Servers[0])
+	if ifaceName != "" {
+		Log(ctx, logger.Debug(), "Resolver #%d: resolved interface %q from routing table for %s",
+			resolver.Number, ifaceName, resolver.Servers[0])
+	}
+	return ifaceName
+}
+
+// routeInterfaceForIP is resolveInterfaceForIP, replaceable in tests.
+var routeInterfaceForIP = resolveInterfaceForIP
+
+// domainlessTunnelResolver reports whether a resolver entry with no domains
+// carries a VPN's DNS servers, and returns its interface.
+//
+// Some VPN clients (GlobalProtect is the field case) set their DNS servers as
+// the system's main resolver without naming any domains. ctrld cannot route by
+// suffix to such a resolver, but it must still know these servers belong to the
+// VPN: otherwise the OS resolver treats them like the local network's DNS, and
+// a home router or hotspot that answers first wins for internal names that also
+// exist publicly. Windows keeps these servers as domain-less VPN DNS; this is
+// the macOS equivalent.
+//
+// Only a main-section entry whose servers route through a tunnel interface
+// qualifies. Scoped and Supplemental entries are skipped, and so is the local
+// network's own resolver, which also has no domains but routes over a physical
+// interface.
+func domainlessTunnelResolver(ctx context.Context, resolver *resolverInfo) (string, bool) {
+	if len(resolver.Servers) == 0 || len(resolver.Domains) != 0 ||
+		resolver.Scoped() || strings.Contains(resolver.Flags, "Supplemental") {
+		return "", false
+	}
+	ifaceName := resolverInterface(ctx, resolver)
+	if !isTunnelInterfaceName(ifaceName) {
+		return "", false
+	}
+	logger := *ProxyLogger.Load()
+	Log(ctx, logger.Debug(), "Resolver #%d: domain-less VPN DNS resolver — interface: %q, servers: %v",
+		resolver.Number, ifaceName, resolver.Servers)
+	return ifaceName, true
+}
+
+// isTunnelInterfaceName reports whether name is a macOS tunnel interface:
+// utun (Network Extension and WireGuard VPNs), ipsec (built-in IKEv2/IPsec),
+// or ppp (L2TP/PPTP).
+func isTunnelInterfaceName(name string) bool {
+	for _, prefix := range []string{"utun", "ipsec", "ppp"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // resolveInterfaceForIP uses the macOS routing table to determine which network
