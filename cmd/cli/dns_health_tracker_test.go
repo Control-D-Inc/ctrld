@@ -24,7 +24,12 @@ func TestDNSHealthTrackerSurvivesWarnings(t *testing.T) {
 			t.Fatalf("health tracker given to the DNS configurators panicked: %v", r)
 		}
 	}()
-	dnsHealthTracker.SetUnhealthy(testDNSWarnable, nil)
-	dnsHealthTracker.SetUnhealthy(testDNSWarnable, health.Args{health.ArgError: "x"})
-	dnsHealthTracker.SetHealthy(testDNSWarnable)
+	// A nil tracker would not panic, but it prints a stack trace to stderr in
+	// CI on every call, which corrupted the output of ctrld --version.
+	if dnsHealthTracker() == nil {
+		t.Fatal("dnsHealthTracker() is nil")
+	}
+	dnsHealthTracker().SetUnhealthy(testDNSWarnable, nil)
+	dnsHealthTracker().SetUnhealthy(testDNSWarnable, health.Args{health.ArgError: "x"})
+	dnsHealthTracker().SetHealthy(testDNSWarnable)
 }

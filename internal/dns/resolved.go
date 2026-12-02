@@ -20,6 +20,20 @@ import (
 	"tailscale.com/util/dnsname"
 )
 
+// osConfigurationSetWarnable is declared here, not with the other copies from
+// upstream manager.go in manager_ctrld.go, because only the resolved manager
+// uses it in this fork. On other platforms it would be unused (staticcheck
+// U1000).
+var osConfigurationSetWarnable = health.Register(&health.Warnable{
+	Code:  "ctrld-dns-set-os-config-failed",
+	Title: "Failed to set system DNS configuration",
+	Text: func(args health.Args) string {
+		return fmt.Sprintf("Tailscale failed to set the DNS configuration of your device: %v", args[health.ArgError])
+	},
+	Severity:  health.SeverityMedium,
+	DependsOn: []*health.Warnable{health.NetworkStatusWarnable},
+})
+
 // DBus entities we talk to.
 //
 // DBus is an RPC bus. In particular, the bus we're talking to is the

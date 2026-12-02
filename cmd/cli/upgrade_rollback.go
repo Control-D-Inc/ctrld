@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -246,8 +247,14 @@ var binaryVersionFn = binaryVersion
 func binaryVersion(path string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), binaryVersionTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, path, "--version").CombinedOutput()
+	// Read stdout only: ctrld prints its version there, and anything on
+	// stderr, such as a library warning, must not become part of it.
+	out, err := exec.CommandContext(ctx, path, "--version").Output()
 	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && len(bytes.TrimSpace(exitErr.Stderr)) > 0 {
+			return "", fmt.Errorf("running %s --version: %w: %s", path, err, bytes.TrimSpace(exitErr.Stderr))
+		}
 		return "", fmt.Errorf("running %s --version: %w", path, err)
 	}
 	ver, found := strings.CutPrefix(strings.TrimSpace(string(out)), "ctrld version ")

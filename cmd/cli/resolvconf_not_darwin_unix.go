@@ -5,10 +5,12 @@ package cli
 import (
 	"net"
 	"net/netip"
+	"sync"
 
 	"tailscale.com/control/controlknobs"
 	"tailscale.com/health"
 	"tailscale.com/util/dnsname"
+	"tailscale.com/util/eventbus"
 	"tailscale.com/util/syspolicy/policyclient"
 
 	"github.com/Control-D-Inc/ctrld/internal/dns"
@@ -55,14 +57,20 @@ func newLoopbackOSConfigurator() (dns.OSConfigurator, error) {
 	return newOSConfigurator(noopLogf, "lo")
 }
 
-// dnsHealthTracker is the health tracker given to the DNS OS configurators.
-// It must stay nil: every *health.Tracker method returns early on a nil
-// receiver, but a zero-value &health.Tracker{} has a nil eventbus publisher
-// in tailscale.com v1.104, so its SetUnhealthy panics. The resolv.conf
-// trample watcher calls SetUnhealthy, which crashed the ctrld service.
-var dnsHealthTracker *health.Tracker
+// dnsHealthTracker returns the health tracker given to the DNS OS
+// configurators, created on first use. It must be built by health.NewTracker:
+//   - A zero-value &health.Tracker{} has a nil eventbus publisher in
+//     tailscale.com v1.104, so its SetUnhealthy panics. The resolv.conf
+//     trample watcher calls SetUnhealthy, which crashed the ctrld service.
+//   - A nil tracker does not panic, but each call on it prints a warning with
+//     a stack trace to stderr when GITHUB_ACTIONS or CI=true is set. The Linux
+//     package init starts the resolved manager, which calls it, so every ctrld
+//     process printed that warning in CI, even for --version.
+var dnsHealthTracker = sync.OnceValue(func() *health.Tracker {
+	return health.NewTracker(eventbus.New())
+})
 
 // newOSConfigurator creates an OSConfigurator for DNS management on the given interface.
 func newOSConfigurator(logf func(format string, args ...any), ifName string) (dns.OSConfigurator, error) {
-	return dns.NewOSConfigurator(logf, dnsHealthTracker, nil, policyclient.NoPolicyClient{}, &controlknobs.Knobs{}, ifName)
+	return dns.NewOSConfigurator(logf, dnsHealthTracker(), nil, policyclient.NoPolicyClient{}, &controlknobs.Knobs{}, ifName)
 }

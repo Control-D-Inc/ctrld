@@ -45,10 +45,16 @@ func (b *syncBuffer) String() string {
 const (
 	envFakeVersionOutput = "CTRLD_TEST_FAKE_VERSION_OUTPUT"
 	envFakeVersionSilent = "<silent>"
+	// envFakeVersionStderr, when set with envFakeVersionOutput, is written to
+	// stderr first, like a library warning in a real ctrld process.
+	envFakeVersionStderr = "CTRLD_TEST_FAKE_VERSION_STDERR"
 )
 
 func TestMain(m *testing.M) {
 	if out := os.Getenv(envFakeVersionOutput); out != "" {
+		if warning := os.Getenv(envFakeVersionStderr); warning != "" {
+			fmt.Fprintln(os.Stderr, warning)
+		}
 		if out != envFakeVersionSilent {
 			fmt.Println(out)
 		}

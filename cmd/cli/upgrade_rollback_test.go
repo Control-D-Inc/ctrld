@@ -158,6 +158,21 @@ func TestBinaryVersion(t *testing.T) {
 		}
 	})
 
+	t.Run("ignores stderr output", func(t *testing.T) {
+		// tailscale.com prints a warning with a stack trace to stderr in CI
+		// (GITHUB_ACTIONS or CI=true) when it gets a nil health tracker. Text
+		// on stderr must not become part of the version.
+		t.Setenv(envFakeVersionOutput, "ctrld version dev-94fbd3f")
+		t.Setenv(envFakeVersionStderr, "## WARNING: (non-fatal) nil health.Tracker (being strict in CI):\ngoroutine 12 [running]:")
+		got, err := binaryVersion(os.Args[0])
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got != "dev-94fbd3f" {
+			t.Errorf("binaryVersion() = %q, want %q", got, "dev-94fbd3f")
+		}
+	})
+
 	t.Run("rejects a binary that prints no version", func(t *testing.T) {
 		// A ctrld.exe_previous that exists and runs, but produces no version output.
 		// Restoring it would replace a hung service with one that cannot start at all.
