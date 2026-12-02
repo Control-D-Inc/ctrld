@@ -204,3 +204,92 @@ func readLogText(t *testing.T, path string) string {
 	}
 	return string(b)
 }
+
+// TestAPILogLevelReplacesSavedLevel runs the logging steps of a --cd start
+// whose config on disk holds the log_level an earlier ctrld saved: logging
+// starts with that level, then the API config arrives with none, so
+// --log-level gives the level.
+func TestAPILogLevelReplacesSavedLevel(t *testing.T) {
+	tests := []struct {
+		name       string
+		savedLevel string
+		flag       string
+		verbose    int
+		wantQuery  bool
+	}{
+		{"saved debug gives way to --log-level notice", "debug", "notice", 0, false},
+		{"saved info gives way to --log-level notice", "info", "notice", 0, false},
+		{"-vv still wins", "debug", "notice", 2, true},
+		{"no flag keeps the debug default", "debug", "", 0, true},
+		{"saved notice stays notice", "notice", "notice", 0, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			saveLogLevelGlobals(t)
+			stubHeaderSnapshotSources(t)
+			path := filepath.Join(t.TempDir(), "ctrld.log")
+			logPath, logLevelFlag, verbose, silent = path, tc.flag, tc.verbose, false
+			cdUID = "test-uid"
+
+			// The config on disk, as an earlier run wrote it.
+			cfg = ctrld.Config{}
+			cfg.Service.LogPath = path
+			cfg.Service.LogLevel = tc.savedLevel
+			processLogAndCacheFlags(viper.New(), &cfg)
+			p := &prog{cfg: &cfg}
+			initLoggingWithBackup(false)
+			oldLogPath, oldLogLevel := cfg.Service.LogPath, cfg.Service.LogLevel
+
+			// The API config replaces it and has no log_level.
+			cfg = ctrld.Config{}
+			processLogAndCacheFlags(viper.New(), &cfg)
+			p.applyAPILogConfig(oldLogPath, oldLogLevel)
+
+			writeQueryAndNotice()
+			closeStartLogFile()
+
+			text := readLogText(t, path)
+			if got := strings.Contains(text, queryLine); got != tc.wantQuery {
+				t.Fatalf("query line in %s = %v, want %v:\n%s", filepath.Base(path), got, tc.wantQuery, text)
+			}
+			if !strings.Contains(text, noticeLine) {
+				t.Fatalf("notice line missing:\n%s", text)
+			}
+		})
+	}
+}
+
+// TestAPILogLevelReplacesSavedLevelInternalLog is the same start without
+// --log: the internal debug stream follows the level of the API config.
+func TestAPILogLevelReplacesSavedLevelInternalLog(t *testing.T) {
+	saveLogLevelGlobals(t)
+	stubHeaderSnapshotSources(t)
+	dir := t.TempDir()
+	homedir, cdUID = dir, "test-uid"
+	logPath, logLevelFlag, verbose, silent = "", "notice", 0, false
+
+	cfg = ctrld.Config{}
+	cfg.Service.LogLevel = "debug"
+	processLogAndCacheFlags(viper.New(), &cfg)
+	p := &prog{cfg: &cfg}
+	p.initInternalLogging(nil)
+	t.Cleanup(func() {
+		p.internalLogWriter.closeLogFile()
+		p.internalJournalWriter.closeLogFile()
+	})
+	oldLogPath, oldLogLevel := cfg.Service.LogPath, cfg.Service.LogLevel
+
+	cfg = ctrld.Config{}
+	processLogAndCacheFlags(viper.New(), &cfg)
+	p.applyAPILogConfig(oldLogPath, oldLogLevel)
+
+	writeQueryAndNotice()
+
+	text := rotatingFileTestContent(t, filepath.Join(dir, logFileName))
+	if strings.Contains(text, queryLine) {
+		t.Fatalf("query line in the internal log:\n%s", text)
+	}
+	if !strings.Contains(text, noticeLine) {
+		t.Fatalf("notice line missing:\n%s", text)
+	}
+}

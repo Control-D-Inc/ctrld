@@ -154,27 +154,33 @@ func initLoggingWithBackup(doBackup bool) []io.Writer {
 	// TODO: find a better way.
 	ctrld.ProxyLogger.Store(&l)
 
+	applyLogLevel(&cfg.Service)
+	return writers
+}
+
+// applyLogLevel sets the global log level from the flags and sc:
+// --silent, then -v and -vv, then log_level, then notice.
+func applyLogLevel(sc *ctrld.ServiceConfig) {
 	zerolog.SetGlobalLevel(zerolog.NoticeLevel)
-	logLevel := cfg.Service.LogLevel
+	logLevel := sc.LogLevel
 	switch {
 	case silent:
 		zerolog.SetGlobalLevel(zerolog.NoLevel)
-		return writers
+		return
 	case verbose == 1:
 		logLevel = "info"
 	case verbose > 1:
 		logLevel = "debug"
 	}
 	if logLevel == "" {
-		return writers
+		return
 	}
 	level, err := zerolog.ParseLevel(logLevel)
 	if err != nil {
 		mainLog.Load().Warn().Err(err).Msg("could not set log level")
-		return writers
+		return
 	}
 	zerolog.SetGlobalLevel(level)
-	return writers
 }
 
 func initCache() {

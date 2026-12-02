@@ -415,7 +415,7 @@ func run(appCallback *AppCallback, stopCh chan struct{}) {
 		return
 	}
 
-	oldLogPath := cfg.Service.LogPath
+	oldLogPath, oldLogLevel := cfg.Service.LogPath, cfg.Service.LogLevel
 	// Whether this run got its configuration from the API, which is what the
 	// managed-config marker may claim once the configuration is on disk.
 	managedConfigFetched := false
@@ -522,9 +522,7 @@ func run(appCallback *AppCallback, stopCh chan struct{}) {
 	}
 	recordManagedConfigForStart(managedConfigFetched, wasManagedConfig)
 
-	if newLogPath := cfg.Service.LogPath; newLogPath != "" && oldLogPath != newLogPath {
-		p.switchLogPath(oldLogPath, newLogPath)
-	}
+	p.applyAPILogConfig(oldLogPath, oldLogLevel)
 
 	if err := validateConfig(&cfg); err != nil {
 		failRunUnclassified(mainLog.Load().Error().Err(err), fmt.Sprintf("invalid config: %v", err), p.notifyExitToLogServer)

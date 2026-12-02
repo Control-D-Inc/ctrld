@@ -272,6 +272,36 @@ func (p *prog) initLoggingAfterProvisioning() {
 	p.initLogging(false)
 }
 
+// applyAPILogConfig gives the logging of this run the log_path and log_level
+// of the API config. Logging started with the config on disk, which an earlier
+// run wrote: a ctrld that applied its old debug default for --log saved
+// log_level = "debug" there, and that level would otherwise stay for the whole
+// run although the API config, or --log-level, now gives another one. A new
+// log_path initializes logging again, which applies the level too.
+func (p *prog) applyAPILogConfig(oldLogPath, oldLogLevel string) {
+	if newLogPath := p.cfg.Service.LogPath; newLogPath != "" && oldLogPath != newLogPath {
+		p.switchLogPath(oldLogPath, newLogPath)
+		return
+	}
+	if p.cfg.Service.LogLevel != oldLogLevel {
+		p.applyLogLevel()
+	}
+}
+
+// applyLogLevel sets the global log level again after log_level changed,
+// without opening the log files again. The internal streams keep the level
+// that initInternalLogging gives them.
+func (p *prog) applyLogLevel() {
+	if silent {
+		return
+	}
+	applyLogLevel(&p.cfg.Service)
+	if verbose == 0 && p.needInternalLogging() {
+		zerolog.SetGlobalLevel(internalLogLevel(&p.cfg.Service))
+	}
+	mainLog.Load().Notice().Msgf("log level set to %s", zerolog.GlobalLevel())
+}
+
 // switchLogPath moves the logging of this run to the log_path that the API
 // config set. The header of the new file leads it, the lines of an earlier
 // local log_path file follow that header, and the internal streams close,
