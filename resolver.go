@@ -162,6 +162,68 @@ func isLanOnlyQuery(ctx context.Context) bool {
 	return lanOnly
 }
 
+// NoControlDQueryCtxKey is the context.Context key that keeps an OS resolver
+// query off every Control D resolver.
+type NoControlDQueryCtxKey struct{}
+
+// NoControlDQueryCtx returns a context.Context with NoControlDQueryCtxKey set.
+//
+// An OS resolver query made with it goes to no nameserver in Control D's DNS
+// ranges: neither ctrld's own public fallback nor a Control D address that
+// DHCP supplied, such as a router that hands out 76.76.2.22. It is for a
+// lookup that must not reach Control D at all, such as a Network Bound
+// profile off the organization network (#779).
+func NoControlDQueryCtx(ctx context.Context) context.Context {
+	return context.WithValue(ctx, NoControlDQueryCtxKey{}, true)
+}
+
+// isNoControlDQuery reports whether ctx was made by NoControlDQueryCtx.
+func isNoControlDQuery(ctx context.Context) bool {
+	noControlD, _ := ctx.Value(NoControlDQueryCtxKey{}).(bool)
+	return noControlD
+}
+
+// controlDDNSPrefixes are the anycast ranges that serve Control D DNS, from
+// https://docs.controld.com/docs/control-d-ip-ranges.
+var controlDDNSPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("76.76.2.0/24"),
+	netip.MustParsePrefix("76.76.10.0/24"),
+	netip.MustParsePrefix("2606:1a40::/48"),
+	netip.MustParsePrefix("2606:1a40:1::/48"),
+}
+
+// isControlDNameserver reports whether server, in host:port form, is in one of
+// Control D's DNS ranges.
+func isControlDNameserver(server string) bool {
+	host, _, err := net.SplitHostPort(server)
+	if err != nil {
+		host = server
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, p := range controlDDNSPrefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// withoutControlDNameservers returns servers without the ones in Control D's
+// DNS ranges.
+func withoutControlDNameservers(servers []string) []string {
+	out := make([]string, 0, len(servers))
+	for _, s := range servers {
+		if !isControlDNameserver(s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 // defaultNameservers is like nameservers with each element formed "ip:53".
 func defaultNameservers() []string {
 	ns := nameservers()
@@ -750,6 +812,9 @@ func (o *osResolver) resolve(ctx context.Context, msg *dns.Msg) (*dns.Msg, error
 	// A LAN-only query is never sent to a public nameserver.
 	if isLanOnlyQuery(ctx) {
 		publicServers = nil
+	}
+	if isNoControlDQuery(ctx) {
+		publicServers = withoutControlDNameservers(publicServers)
 	}
 	numServers := len(nss) + len(publicServers)
 

@@ -925,6 +925,9 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 		// covers Active Directory names. The LAN classification below still
 		// runs, so PTR and LAN hostname lookups keep their own handling.
 		ctx = ctrld.LanQueryCtx(ctx)
+		// Nor may a Control D address that a network handed out, such as an
+		// office router's 76.76.2.22, still in the list after the move (#779).
+		ctx = ctrld.NoControlDQueryCtx(ctx)
 		ctrld.Log(ctx, mainLog.Load().Debug(), "%s -> %v", req.ufr.matchedPolicy, upstreams)
 	}
 	if nat64Discovery {
@@ -2518,6 +2521,11 @@ func (p *prog) handleNetworkChange(delta *networkChangeDelta, isMajorChange bool
 
 	if !changed {
 		mainLog.Load().Debug().Msg("Ignoring interface change - no valid interfaces affected")
+		// The change is ignored, but a link that was in use went down: its
+		// nameservers must not stay in the OS resolver (#779).
+		if lostUsableLink(before, delta.New, validIfaces) {
+			linkDownOSResolverReadFn(p)
+		}
 		// Minor interface changes can still accompany pf/WFP or VPN DNS changes.
 		// On macOS, bound the immediate full reconciliation so link-local-only
 		// notification storms do not run pfctl/scutil work for every event.

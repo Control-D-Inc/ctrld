@@ -52,13 +52,16 @@ func sourceTestGlobals(t *testing.T) {
 	valid, route := networkChangeValidInterfacesFn, networkChangeDefaultRouteIPFn
 	reconcile, ignored := networkChangeReconcileFn, networkChangeIgnoredInterceptFn
 	readOSResolver := networkChangeReadOSResolverFn
+	linkDownRead := linkDownOSResolverReadFn
 	intercept := dnsIntercept
 	dnsIntercept = true
 	networkChangeValidInterfacesFn = func() map[string]struct{} { return map[string]struct{}{"en0": {}} }
 	networkChangeDefaultRouteIPFn = func() string { return "" }
 	// Nor may it read the host's nameservers.
 	networkChangeReadOSResolverFn = func(*prog) {}
+	linkDownOSResolverReadFn = func(*prog) {}
 	t.Cleanup(func() {
+		linkDownOSResolverReadFn = linkDownRead
 		ctrld.SetDefaultLocalIPv4(v4)
 		ctrld.SetDefaultLocalIPv6(v6)
 		networkChangeValidInterfacesFn, networkChangeDefaultRouteIPFn = valid, route
