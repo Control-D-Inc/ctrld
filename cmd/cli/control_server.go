@@ -115,13 +115,21 @@ func abortStoppedRequest() {
 // A client that gives up does not end ctx while the handler has not read the
 // request body, because net/http sees a closed connection only after the body.
 // That answer still belongs to the run that is active, so it can be stored.
+//
+// The fetch gets at most deactivationPinRefreshTimeout. When the API does not
+// answer in time, the last answer of this run stays in force, as for any other
+// failed fetch. Without this bound, an API that drops every packet holds the
+// fetch for two 20 s attempts, the CLI gives up after 30 s, and ctrld cannot
+// be stopped on the networks where the user most needs to stop it (#781).
 func refreshDeactivationPin(ctx context.Context) error {
+	fetchCtx, cancel := context.WithTimeout(ctx, deactivationPinRefreshTimeout)
+	defer cancel()
 	rcReq := &controld.ResolverConfigRequest{
 		RawUID:   cdUID,
 		Version:  rootCmd.Version,
-		Metadata: ctrld.SystemMetadataRuntime(ctx),
+		Metadata: ctrld.SystemMetadataRuntime(fetchCtx),
 	}
-	rc, err := fetchResolverConfig(ctx, rcReq, cdDev)
+	rc, err := fetchResolverConfig(fetchCtx, rcReq, cdDev)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		mainLog.Load().Warn().Err(ctxErr).Msg("deactivation request ended before the pin code answer, not storing it")
 		return ctxErr
@@ -138,6 +146,11 @@ func refreshDeactivationPin(ctx context.Context) error {
 	}
 	return nil
 }
+
+// deactivationPinRefreshTimeout bounds the API fetch of a deactivation check.
+// It must stay well below the control client's 30 s timeout, so the handler
+// answers before the CLI gives up. It is a variable so tests can shorten it.
+var deactivationPinRefreshTimeout = 10 * time.Second
 
 // sendLogsToAPI uploads a log. It is a variable so tests can hold an upload.
 var sendLogsToAPI = controld.SendLogs

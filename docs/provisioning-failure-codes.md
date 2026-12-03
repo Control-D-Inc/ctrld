@@ -17,7 +17,8 @@ stable code on three surfaces:
   listener 40–49, service 50–59. This does not change other existing
   exit-code contracts: `ctrld status` still exits 0–3, an invalid
   deactivation pin still exits 126, and a deactivation pin that cannot be
-  checked while the Control D API is unavailable exits 125.
+  checked while the Control D API is unavailable, or because the running
+  service did not answer the check, exits 125.
 
 A customer or administrator only needs to report the code (or the whole
 output line). The table below is the maintained support mapping; it must

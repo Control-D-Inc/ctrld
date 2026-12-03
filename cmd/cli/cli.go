@@ -2841,10 +2841,13 @@ var errRequiredDeactivationPin = errors.New("deactivation pin is required to sto
 // errTooManyDeactivationPin represents an error indicating excessive deactivation PIN request attempts.
 var errTooManyDeactivationPin = errors.New("too many request attempts")
 
-// errUnverifiableDeactivationPin reports that this run never had an answer from
-// the API about the PIN, so it can neither check one nor establish that none is
-// required. Refusing is the only safe answer: the alternative hands a
-// PIN-protected device to whoever asks for the duration of an API outage.
+// errUnverifiableDeactivationPin reports that the PIN cannot be checked: either
+// this run never had an answer from the API about the PIN, or the running ctrld
+// service did not answer the deactivation check at all (for example a timeout).
+// Neither can check a PIN nor establish that none is required. Refusing is the
+// only safe answer: the alternative hands a PIN-protected device to whoever asks
+// for the duration of an API outage. It exits 125, never 126, so a caller does
+// not ask for a PIN the endpoint may not have (#781).
 var errUnverifiableDeactivationPin = errors.New("cannot verify the deactivation pin while the Control D API is unavailable, try again once it returns")
 
 // checkDeactivationPin validates if the deactivation pin matches one in ControlD config.
@@ -2888,7 +2891,11 @@ func checkDeactivationPin(s service.Service, stopCh chan struct{}) error {
 			return errUnverifiableDeactivationPin
 		}
 	}
-	mainLog.Load().Error().Err(err).Msg(errInvalidDeactivationPin.Error())
+	if err != nil {
+		mainLog.Load().Error().Err(err).Msg(errUnverifiableDeactivationPin.Error())
+		return errUnverifiableDeactivationPin
+	}
+	mainLog.Load().Error().Msg(errInvalidDeactivationPin.Error())
 	return errInvalidDeactivationPin
 }
 
