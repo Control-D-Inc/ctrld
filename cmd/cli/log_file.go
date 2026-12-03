@@ -88,7 +88,55 @@ func newRotatingFile(path string, budget logBudget, open func(string, int) (*os.
 	}
 	rf.f = f
 	rf.size = st.Size()
+	rf.restrictExistingFiles()
 	return rf, nil
+}
+
+// restrictExistingFiles limits who can read the files of the stream that are
+// there already. An earlier version left the current file and the backups
+// readable by every local user on Windows, and neither an append nor a rename
+// changes that. A file that cannot change keeps working: the stream must not
+// stop for it, so the error only goes to the log.
+func (rf *rotatingFile) restrictExistingFiles() {
+	for _, path := range existingStreamFiles(rf.path) {
+		if err := restrictLogFile(path); err != nil {
+			mainLog.Load().Warn().Err(err).Msgf("could not restrict access to log file %s", path)
+		}
+	}
+}
+
+// existingStreamFiles returns path and each file that a rotation of path
+// leaves: the numbered backups at any number, and the file of a rotation with
+// no backup.
+func existingStreamFiles(path string) []string {
+	dir := filepath.Dir(path)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	base := filepath.Base(path)
+	var files []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() {
+			continue
+		}
+		switch suffix, found := strings.CutPrefix(name, base); {
+		case !found:
+			continue
+		case suffix == "", suffix == rotatingSuffix:
+		default:
+			number, ok := strings.CutPrefix(suffix, ".")
+			if !ok {
+				continue
+			}
+			if _, err := strconv.Atoi(number); err != nil {
+				continue
+			}
+		}
+		files = append(files, filepath.Join(dir, name))
+	}
+	return files
 }
 
 // openFile opens the file through the platform helper, which holds the flags

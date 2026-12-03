@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
-	"tailscale.com/logtail/backoff"
+	"tailscale.com/util/backoff"
 )
 
 const (
@@ -210,9 +210,18 @@ const (
 //
 // https://learn.microsoft.com/en-us/windows/win32/winsock/windows-sockets-error-codes-2
 var (
-	windowsENETUNREACH  = syscall.Errno(10051)
-	windowsEHOSTUNREACH = syscall.Errno(10065)
+	windowsENETUNREACH   = syscall.Errno(10051)
+	windowsEHOSTUNREACH  = syscall.Errno(10065)
+	windowsEADDRNOTAVAIL = syscall.Errno(10049)
 )
+
+// IsAddrNotAvailable reports whether err is a failure to use a local address
+// the host no longer has (EADDRNOTAVAIL), for example a bind to the address of
+// an adapter that went away. On Windows this is the raw WSAEADDRNOTAVAIL code,
+// which syscall.EADDRNOTAVAIL never equals.
+func IsAddrNotAvailable(err error) bool {
+	return errors.Is(err, syscall.EADDRNOTAVAIL) || errors.Is(err, windowsEADDRNOTAVAIL)
+}
 
 // IsUnreachable reports whether err indicates the destination network or host
 // has no route (ENETUNREACH/EHOSTUNREACH). These are the errors produced when

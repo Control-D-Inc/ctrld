@@ -45,10 +45,16 @@ func (b *syncBuffer) String() string {
 const (
 	envFakeVersionOutput = "CTRLD_TEST_FAKE_VERSION_OUTPUT"
 	envFakeVersionSilent = "<silent>"
+	// envFakeVersionStderr, when set with envFakeVersionOutput, is written to
+	// stderr first, like a library warning in a real ctrld process.
+	envFakeVersionStderr = "CTRLD_TEST_FAKE_VERSION_STDERR"
 )
 
 func TestMain(m *testing.M) {
 	if out := os.Getenv(envFakeVersionOutput); out != "" {
+		if warning := os.Getenv(envFakeVersionStderr); warning != "" {
+			fmt.Fprintln(os.Stderr, warning)
+		}
 		if out != envFakeVersionSilent {
 			fmt.Println(out)
 		}
@@ -71,6 +77,11 @@ func TestMain(m *testing.M) {
 	newUpgradeCmd = func(exe string) *exec.Cmd {
 		return exec.Command(exe, "-test.run=^$")
 	}
+
+	// The recovery tests written for the reset-first flow run it on every
+	// platform. The Windows probe-first flow (#768) has its own tests, which
+	// turn it on.
+	networkChangeProbeFirstFn = func() bool { return false }
 
 	os.Exit(m.Run())
 }

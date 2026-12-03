@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
-	"tailscale.com/logtail/backoff"
+	"tailscale.com/util/backoff"
 
 	"github.com/Control-D-Inc/ctrld"
 )

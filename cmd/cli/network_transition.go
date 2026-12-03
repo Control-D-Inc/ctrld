@@ -18,7 +18,7 @@ import (
 
 type networkChangeMonitor interface {
 	Close() error
-	RegisterChangeCallback(netmon.ChangeFunc) func()
+	RegisterChangeCallback(networkChangeFunc) func()
 	IsMajorChangeFrom(*netmon.State, *netmon.State) bool
 	Start()
 }
@@ -26,9 +26,9 @@ type networkChangeMonitor interface {
 // Tests replace these functions to avoid changes to host DNS and PF state.
 var (
 	newNetworkChangeMonitorFn = func(logf func(string, ...any)) (networkChangeMonitor, error) {
-		return netmon.New(logf)
+		return newMajorChangeMonitor(logf)
 	}
-	networkChangeCurrentStateFn = func(delta *netmon.ChangeDelta) *netmon.State {
+	networkChangeCurrentStateFn = func(delta *networkChangeDelta) *netmon.State {
 		if delta.Monitor != nil {
 			return delta.Monitor.InterfaceState()
 		}
@@ -119,7 +119,7 @@ func prefixBits(addr netip.Addr, mask net.IPMask) int {
 
 // netmon v1.74.0 caches only major snapshots. Minor and time-jump events
 // belong to their Old snapshot, not their distinct New snapshot.
-func networkSnapshotCurrent(delta *netmon.ChangeDelta, major bool, current *netmon.State) bool {
+func networkSnapshotCurrent(delta *networkChangeDelta, major bool, current *netmon.State) bool {
 	if major || delta.Monitor == nil {
 		return current == delta.New
 	}
@@ -128,7 +128,7 @@ func networkSnapshotCurrent(delta *netmon.ChangeDelta, major bool, current *netm
 
 // Callers hold networkSourceMu. Preserve minor changes within the current
 // major epoch, but use a new major snapshot even before its callback runs.
-func (p *prog) sourceCommitState(delta *netmon.ChangeDelta) *netmon.State {
+func (p *prog) sourceCommitState(delta *networkChangeDelta) *netmon.State {
 	if delta.Monitor != nil {
 		if current := networkChangeCurrentStateFn(delta); current != p.networkSourceEpoch {
 			return current

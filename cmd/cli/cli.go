@@ -38,8 +38,8 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
-	"tailscale.com/logtail/backoff"
 	"tailscale.com/net/netmon"
+	"tailscale.com/util/backoff"
 
 	"github.com/Control-D-Inc/ctrld"
 	"github.com/Control-D-Inc/ctrld/internal/controld"
@@ -377,6 +377,9 @@ func run(appCallback *AppCallback, stopCh chan struct{}) {
 		return
 	}
 
+	if !validateLogLevelFlag(p.notifyExitToLogServer) {
+		return
+	}
 	processLogAndCacheFlags(v, &cfg)
 
 	// Log config do not have thing to validate, so it's safe to init log here,
@@ -412,7 +415,7 @@ func run(appCallback *AppCallback, stopCh chan struct{}) {
 		return
 	}
 
-	oldLogPath := cfg.Service.LogPath
+	oldLogPath, oldLogLevel := cfg.Service.LogPath, cfg.Service.LogLevel
 	// Whether this run got its configuration from the API, which is what the
 	// managed-config marker may claim once the configuration is on disk.
 	managedConfigFetched := false
@@ -465,6 +468,7 @@ func run(appCallback *AppCallback, stopCh chan struct{}) {
 			p.mu.Lock()
 			p.rc = pf.rc
 			p.mu.Unlock()
+			p.applyNetworkBound(pf.rc)
 			managedConfigFetched = true
 		}
 	}
@@ -518,9 +522,7 @@ func run(appCallback *AppCallback, stopCh chan struct{}) {
 	}
 	recordManagedConfigForStart(managedConfigFetched, wasManagedConfig)
 
-	if newLogPath := cfg.Service.LogPath; newLogPath != "" && oldLogPath != newLogPath {
-		p.switchLogPath(oldLogPath, newLogPath)
-	}
+	p.applyAPILogConfig(oldLogPath, oldLogLevel)
 
 	if err := validateConfig(&cfg); err != nil {
 		failRunUnclassified(mainLog.Load().Error().Err(err), fmt.Sprintf("invalid config: %v", err), p.notifyExitToLogServer)
@@ -548,6 +550,10 @@ func run(appCallback *AppCallback, stopCh chan struct{}) {
 		}
 		mainLog.Load().Info().Int("pid", cmd.Process.Pid).Msg("DNS proxy started")
 		os.Exit(0)
+	}
+
+	if err := router.RefreshMerlinStartupScriptFromRunningBinary(); err != nil {
+		mainLog.Load().Warn().Err(err).Msg("could not refresh Merlin startup script")
 	}
 
 	p.onStarted = append(p.onStarted, func() {
@@ -1459,6 +1465,11 @@ func processLogAndCacheFlags(v *viper.Viper, cfg *ctrld.Config) {
 	lastConfigLogValues.Store(&configLogValues{logPath: cfg.Service.LogPath, logLevel: cfg.Service.LogLevel})
 	if logPath != "" {
 		cfg.Service.LogPath = logPath
+	}
+	// A log_level in the config wins over --log-level, so the custom config of
+	// a Control D Endpoint can still turn debug logging on or off.
+	if cfg.Service.LogLevel == "" && logLevelFlag != "" {
+		cfg.Service.LogLevel = logLevelFlag
 	}
 	if logPath != "" && cfg.Service.LogLevel == "" {
 		cfg.Service.LogLevel = "debug"
@@ -2506,6 +2517,30 @@ func validateCustomHostnameFlag() bool {
 // (INTERCEPT_MODE_INVALID) on the provisioning boundary, so a typo fails with
 // a stable code instead of a bare fatal exit an installer wrapper cannot tell
 // apart from any other crash. An empty mode means the flag was not set.
+// logLevelFlagName is the flag that sets the log level when the config has no
+// log_level.
+const logLevelFlagName = "log-level"
+
+// logLevelFlagUsage is the help text of --log-level.
+const logLevelFlagUsage = `Log level when the config has no log_level: "debug", "info", "notice", "warn", "error", "fatal" or "panic". Unset keeps "debug" for --log and for the internal logs. "-v" and "-vv" win over it`
+
+// validLogLevels are the values of --log-level, the levels that log_level
+// documents.
+var validLogLevels = []string{"debug", "info", "notice", "warn", "error", "fatal", "panic"}
+
+// validateLogLevelFlag reports whether --log-level is empty or valid, and fails
+// provisioning when it is not. A wrong value must stop before the service
+// installs: the service would otherwise run at the level of the config, most
+// often debug, and nothing would show that the value was ignored.
+func validateLogLevelFlag(notify func()) bool {
+	if logLevelFlag == "" || slices.Contains(validLogLevels, logLevelFlag) {
+		return true
+	}
+	msg := fmt.Sprintf("--%s %q is not valid: must be one of %s", logLevelFlagName, logLevelFlag, strings.Join(validLogLevels, ", "))
+	failProvision(newProvisionResult(provisionCodeInvalidFlagCombination, msg, nil, provisionSecrets()...), notify)
+	return false
+}
+
 func validateInterceptModeFlag(mode string) bool {
 	if mode == "" || validInterceptMode(mode) {
 		return true
@@ -2782,6 +2817,21 @@ func noticeWritingControlDConfig() error {
 // deactivationPinInvalidExitCode indicates exit code due to invalid pin code.
 const deactivationPinInvalidExitCode = 126
 
+// deactivationPinUnverifiableExitCode indicates the deactivation pin could not
+// be checked because the Control D API never answered this run. It is not 126
+// so a caller such as the desktop app does not ask for a PIN the endpoint may
+// not have: no PIN typed now can succeed until the API is reachable.
+const deactivationPinUnverifiableExitCode = 125
+
+// deactivationPinExitCode returns the CLI exit code for a failed deactivation
+// pin check.
+func deactivationPinExitCode(err error) int {
+	if errors.Is(err, errUnverifiableDeactivationPin) {
+		return deactivationPinUnverifiableExitCode
+	}
+	return deactivationPinInvalidExitCode
+}
+
 // errInvalidDeactivationPin indicates that the deactivation pin is invalid.
 var errInvalidDeactivationPin = errors.New("deactivation pin is invalid")
 
@@ -2791,10 +2841,13 @@ var errRequiredDeactivationPin = errors.New("deactivation pin is required to sto
 // errTooManyDeactivationPin represents an error indicating excessive deactivation PIN request attempts.
 var errTooManyDeactivationPin = errors.New("too many request attempts")
 
-// errUnverifiableDeactivationPin reports that this run never had an answer from
-// the API about the PIN, so it can neither check one nor establish that none is
-// required. Refusing is the only safe answer: the alternative hands a
-// PIN-protected device to whoever asks for the duration of an API outage.
+// errUnverifiableDeactivationPin reports that the PIN cannot be checked: either
+// this run never had an answer from the API about the PIN, or the running ctrld
+// service did not answer the deactivation check at all (for example a timeout).
+// Neither can check a PIN nor establish that none is required. Refusing is the
+// only safe answer: the alternative hands a PIN-protected device to whoever asks
+// for the duration of an API outage. It exits 125, never 126, so a caller does
+// not ask for a PIN the endpoint may not have (#781).
 var errUnverifiableDeactivationPin = errors.New("cannot verify the deactivation pin while the Control D API is unavailable, try again once it returns")
 
 // checkDeactivationPin validates if the deactivation pin matches one in ControlD config.
@@ -2838,7 +2891,11 @@ func checkDeactivationPin(s service.Service, stopCh chan struct{}) error {
 			return errUnverifiableDeactivationPin
 		}
 	}
-	mainLog.Load().Error().Err(err).Msg(errInvalidDeactivationPin.Error())
+	if err != nil {
+		mainLog.Load().Error().Err(err).Msg(errUnverifiableDeactivationPin.Error())
+		return errUnverifiableDeactivationPin
+	}
+	mainLog.Load().Error().Msg(errInvalidDeactivationPin.Error())
 	return errInvalidDeactivationPin
 }
 

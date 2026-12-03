@@ -21,6 +21,7 @@ func TestMobileStartsNoHostTools(t *testing.T) {
 	_ = resetDNS(iface)
 	_, _ = currentStaticDNS(iface)
 	_, _ = runSCUtilDNS()
+	networkBoundFlushOSCache()
 	osVersion()
 	startupMetadata(context.Background())
 	if _, err := runNativeTargetCommand(context.Background(), "", "/usr/sbin/scutil"); !errors.Is(err, errNoHostTools) {

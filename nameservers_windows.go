@@ -20,6 +20,7 @@ import (
 	"github.com/microsoft/wmi/pkg/hardware/network/netadapter"
 	"github.com/miekg/dns"
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 	"tailscale.com/net/netmon"
 
@@ -299,6 +300,31 @@ func getDNSServers(ctx context.Context) ([]string, error) {
 		if !valid {
 			Log(ctx, logger.Debug(), "Skipping %s (not in validInterfacesMap)", aa.FriendlyName())
 			continue
+		}
+
+		loopbackOnly := aa.FirstDNSServerAddress != nil
+		for dns := aa.FirstDNSServerAddress; dns != nil; dns = dns.Next {
+			ip := dns.Address.IP()
+			if ip != nil && !ip.IsLoopback() {
+				loopbackOnly = false
+			}
+		}
+		if loopbackOnly {
+			// ctrld's own address is the adapter DNS, as in Standard mode, so
+			// Windows reports no other server. The DHCP lease still holds the
+			// network's, and a network-change recovery that keeps ctrld's DNS
+			// settings reads them here (#768). An adapter whose DNS the user
+			// set by hand has saved static nameservers, added below; the
+			// lease's resolver is the one the user chose not to use.
+			lease := func() []string { return dhcpNameserversOfAdapter(aa, addressMap) }
+			for _, ipStr := range leaseNameserversUnlessStatic(adapterSavedStaticNameservers(aa), lease) {
+				if seen[ipStr] {
+					continue
+				}
+				seen[ipStr] = true
+				ns = append(ns, ipStr)
+				Log(ctx, logger.Debug(), "Added DHCP DNS server %s from the lease of adapter %s", ipStr, aa.FriendlyName())
+			}
 		}
 
 		for dns := aa.FirstDNSServerAddress; dns != nil; dns = dns.Next {
@@ -641,4 +667,72 @@ func validInterfaces() map[string]struct{} {
 		m[ifaceName] = struct{}{}
 	}
 	return m
+}
+
+// dhcpNameserversOfAdapter returns the DNS servers of the adapter's current
+// DHCPv4 lease, from the DhcpNameServer value of its Tcpip interface key.
+// Windows keeps that value while the adapter DNS is set by hand. A lease whose
+// address is no longer on the adapter belongs to a previous network and is
+// ignored.
+func dhcpNameserversOfAdapter(aa *winipcfg.IPAdapterAddresses, localAddrs map[string]struct{}) []string {
+	guid, err := aa.LUID.GUID()
+	if err != nil {
+		return nil
+	}
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE,
+		`SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\`+guid.String(), registry.QUERY_VALUE)
+	if err != nil {
+		return nil
+	}
+	defer k.Close()
+	leaseAddr, _, err := k.GetStringValue("DhcpIPAddress")
+	if err != nil {
+		return nil
+	}
+	if _, ok := localAddrs[strings.TrimSpace(leaseAddr)]; !ok {
+		return nil
+	}
+	value, _, err := k.GetStringValue("DhcpNameServer")
+	if err != nil {
+		return nil
+	}
+	return dhcpNameServerValue(value, localAddrs)
+}
+
+// dhcpNameServerValue parses a DhcpNameServer registry value: addresses
+// separated by spaces or commas. Loopback and local addresses are dropped.
+func dhcpNameServerValue(value string, localAddrs map[string]struct{}) []string {
+	var ns []string
+	for _, f := range strings.FieldsFunc(value, func(r rune) bool { return r == ' ' || r == ',' || r == 0 }) {
+		ip := net.ParseIP(strings.TrimSpace(f))
+		if ip == nil || ip.IsLoopback() || ip.IsUnspecified() {
+			continue
+		}
+		if _, ok := localAddrs[ip.String()]; ok {
+			continue
+		}
+		ns = append(ns, ip.String())
+	}
+	return ns
+}
+
+// adapterSavedStaticNameservers returns the static nameservers ctrld saved
+// for the adapter before it set its own address there.
+func adapterSavedStaticNameservers(aa *winipcfg.IPAdapterAddresses) []string {
+	iface, err := net.InterfaceByIndex(int(aa.IfIndex))
+	if err != nil {
+		return nil
+	}
+	saved, _ := SavedStaticNameservers(iface)
+	return saved
+}
+
+// leaseNameserversUnlessStatic returns the DHCP lease's nameservers, unless
+// the adapter has saved static nameservers: then the user set its DNS by hand,
+// and the lease's resolver must not be used.
+func leaseNameserversUnlessStatic(savedStatic []string, lease func() []string) []string {
+	if len(savedStatic) > 0 {
+		return nil
+	}
+	return lease()
 }

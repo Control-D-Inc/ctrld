@@ -78,19 +78,17 @@ func newDohOsHeaderValue() string {
 
 func newDohResolver(uc *UpstreamConfig) *dohResolver {
 	r := &dohResolver{
-		endpoint:          uc.u,
-		isDoH3:            uc.Type == ResolverTypeDOH3,
-		http3RoundTripper: uc.http3RoundTripper,
-		uc:                uc,
+		endpoint: uc.u,
+		isDoH3:   uc.Type == ResolverTypeDOH3,
+		uc:       uc,
 	}
 	return r
 }
 
 type dohResolver struct {
-	uc                *UpstreamConfig
-	endpoint          *url.URL
-	isDoH3            bool
-	http3RoundTripper http.RoundTripper
+	uc       *UpstreamConfig
+	endpoint *url.URL
+	isDoH3   bool
 }
 
 // Resolve performs DNS query with given DNS message using DOH protocol.

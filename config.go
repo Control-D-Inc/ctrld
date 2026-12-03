@@ -25,8 +25,8 @@ import (
 	"github.com/miekg/dns"
 	"github.com/spf13/viper"
 	"golang.org/x/sync/singleflight"
-	"tailscale.com/logtail/backoff"
 	"tailscale.com/net/tsaddr"
+	"tailscale.com/util/backoff"
 
 	"github.com/Control-D-Inc/ctrld/internal/dnsrcode"
 	ctrldnet "github.com/Control-D-Inc/ctrld/internal/net"
@@ -98,6 +98,19 @@ var (
 		controlDDevDomain: "verify.controld.dev",
 	}
 )
+
+// IsControlDVerifyDomain reports whether domain is Control D's verify domain
+// (verify.controld.com or verify.controld.dev) or a name under it, such as
+// the <resolver id>.verify.controld.com lookup that forces a config refresh.
+func IsControlDVerifyDomain(domain string) bool {
+	domain = dns.Fqdn(domain)
+	for _, verify := range controldVerifiedDomain {
+		if dns.IsSubDomain(dns.Fqdn(verify), domain) {
+			return true
+		}
+	}
+	return false
+}
 
 // SetConfigName set the config name that ctrld will look for.
 // DEPRECATED: use SetConfigNameWithPath instead.
@@ -247,6 +260,10 @@ type ServiceConfig struct {
 	CacheEnable             bool           `mapstructure:"cache_enable" toml:"cache_enable,omitempty"`
 	CacheSize               int            `mapstructure:"cache_size" toml:"cache_size,omitempty"`
 	CacheTTLOverride        int            `mapstructure:"cache_ttl_override" toml:"cache_ttl_override,omitempty"`
+	CacheNegativeTTL        int            `mapstructure:"cache_negative_ttl" toml:"cache_negative_ttl,omitempty"`
+	CacheServfailTTL        int            `mapstructure:"cache_servfail_ttl" toml:"cache_servfail_ttl,omitempty"`
+	CacheTTLMin             int            `mapstructure:"cache_ttl_min" toml:"cache_ttl_min,omitempty"`
+	CacheTTLMax             int            `mapstructure:"cache_ttl_max" toml:"cache_ttl_max,omitempty"`
 	CacheServeStale         bool           `mapstructure:"cache_serve_stale" toml:"cache_serve_stale,omitempty"`
 	CacheFlushDomains       []string       `mapstructure:"cache_flush_domains" toml:"cache_flush_domains" validate:"max=256"`
 	MaxConcurrentRequests   *int           `mapstructure:"max_concurrent_requests" toml:"max_concurrent_requests,omitempty" validate:"omitempty,gte=0"`
@@ -301,11 +318,23 @@ type UpstreamConfig struct {
 	// Use IsDiscoverable instead.
 	Discoverable *bool `mapstructure:"discoverable" toml:"discoverable"`
 
-	g                  singleflight.Group
-	rebootstrap        atomic.Int64
-	bootstrapIPs       []string
-	bootstrapIPs4      []string
-	bootstrapIPs6      []string
+	g           singleflight.Group
+	rebootstrap atomic.Int64
+	// rebootstrapHard is set when a pending re-bootstrap must retire the old
+	// transports at once, cancelling their active requests. A re-bootstrap
+	// requested only by ReBootstrapAfterTimeout leaves it unset, and the old
+	// transports then drain (see drainTransports).
+	rebootstrapHard atomic.Bool
+	// drainMu guards draining: transports replaced after a query timeout that
+	// still finish the requests already on them.
+	drainMu       sync.Mutex
+	draining      []*drainingTransports
+	bootstrapIPs  []string
+	bootstrapIPs4 []string
+	bootstrapIPs6 []string
+	// transportMu guards the transport slots below. A query reads them while
+	// another query that runs a re-bootstrap replaces them.
+	transportMu        sync.RWMutex
 	transport          *http.Transport
 	transportOnce      sync.Once
 	transport4         *http.Transport
@@ -623,13 +652,38 @@ func (uc *UpstreamConfig) refreshIncompleteBootstrap() {
 	ProxyLogger.Load().Debug().Msgf("refreshed bootstrap IPs for %q: %v", uc.Domain, ips)
 }
 
-// ReBootstrap re-setup the bootstrap IP and the transport.
+// ReBootstrap re-setup the bootstrap IP and the transport. The next query
+// builds the new transports and retires the old ones, cancelling the requests
+// still active on them. Use it when the old connections are known or likely to
+// be dead (network change, sleep, upstream down).
 func (uc *UpstreamConfig) ReBootstrap() {
 	switch uc.Type {
 	case ResolverTypeDOH, ResolverTypeDOH3, ResolverTypeDOQ, ResolverTypeDOT:
 	default:
 		return
 	}
+	// Set before the singleflight call: a concurrent ReBootstrapAfterTimeout
+	// can share this call's flight, and the hard request must not be lost.
+	uc.rebootstrapHard.Store(true)
+	uc.requestReBootstrap()
+}
+
+// ReBootstrapAfterTimeout is ReBootstrap for a single query that hit its own
+// timeout. One slow answer does not mean the connection is broken, so the old
+// transports are not closed at once: they finish the requests already on them,
+// and are retired when those requests have had their full timeout (see
+// drainTransports). New queries use the new transports. A hard ReBootstrap
+// pending or requested at the same time wins.
+func (uc *UpstreamConfig) ReBootstrapAfterTimeout() {
+	switch uc.Type {
+	case ResolverTypeDOH, ResolverTypeDOH3, ResolverTypeDOQ, ResolverTypeDOT:
+	default:
+		return
+	}
+	uc.requestReBootstrap()
+}
+
+func (uc *UpstreamConfig) requestReBootstrap() {
 	_, _, _ = uc.g.Do("ReBootstrap", func() (any, error) {
 		if uc.rebootstrap.CompareAndSwap(rebootstrapNotStarted, rebootstrapStarted) {
 			ProxyLogger.Load().Debug().Msgf("re-bootstrapping upstream ip for %v", uc)
@@ -654,6 +708,7 @@ func (uc *UpstreamConfig) ForceReBootstrap() {
 	uc.SetupTransport()
 	// Clear any pending lazy re-bootstrap flag so ensureSetupTransport()
 	// doesn't redundantly recreate the transport we just built.
+	uc.rebootstrapHard.Store(false)
 	uc.rebootstrap.Store(rebootstrapNotStarted)
 }
 
@@ -664,23 +719,40 @@ func (uc *UpstreamConfig) CloseTransports() {
 	uc.retireTransports()
 }
 
-// retireTransports permanently closes DoT pools and HTTP/3 transports before
-// their owner discards them. Like closeTransports, it does not acquire an
-// upstream lock: callers that serialize slot access must keep that serialization
-// across retirement and replacement.
-func (uc *UpstreamConfig) retireTransports() {
-	uc.closeTransports()
-	for _, p := range []*dotConnPool{uc.dotClientPool, uc.dotClientPool4, uc.dotClientPool6} {
-		if p != nil {
-			p.Close()
-		}
+// upstreamTransports is one generation of an upstream's transports.
+type upstreamTransports struct {
+	transport, transport4, transport6                         *http.Transport
+	http3RoundTripper, http3RoundTripper4, http3RoundTripper6 http.RoundTripper
+	doqConnPool, doqConnPool4, doqConnPool6                   *doqConnPool
+	dotClientPool, dotClientPool4, dotClientPool6             *dotConnPool
+}
+
+// currentTransports returns the transports in the upstream's slots.
+func (uc *UpstreamConfig) currentTransports() *upstreamTransports {
+	uc.transportMu.RLock()
+	defer uc.transportMu.RUnlock()
+	return &upstreamTransports{
+		transport: uc.transport, transport4: uc.transport4, transport6: uc.transport6,
+		http3RoundTripper: uc.http3RoundTripper, http3RoundTripper4: uc.http3RoundTripper4, http3RoundTripper6: uc.http3RoundTripper6,
+		doqConnPool: uc.doqConnPool, doqConnPool4: uc.doqConnPool4, doqConnPool6: uc.doqConnPool6,
+		dotClientPool: uc.dotClientPool, dotClientPool4: uc.dotClientPool4, dotClientPool6: uc.dotClientPool6,
 	}
-	// Unlike CloseIdleConnections, Close also cancels pending dials and active
-	// HTTP/3 requests, and prevents late requests from reviving the transport.
-	for _, rt := range []http.RoundTripper{uc.http3RoundTripper, uc.http3RoundTripper4, uc.http3RoundTripper6} {
-		if c, ok := rt.(interface{ Close() error }); ok {
-			_ = c.Close()
-		}
+}
+
+// retireTransports permanently closes DoT pools and HTTP/3 transports before
+// their owner discards them, including transports still draining after a query
+// timeout. Like closeTransports, it does not acquire an upstream lock: callers
+// that serialize slot access must keep that serialization across retirement
+// and replacement.
+func (uc *UpstreamConfig) retireTransports() {
+	uc.currentTransports().retire()
+	uc.drainMu.Lock()
+	draining := uc.draining
+	uc.draining = nil
+	uc.drainMu.Unlock()
+	for _, d := range draining {
+		d.timer.Stop()
+		d.ts.retire()
 	}
 }
 
@@ -688,43 +760,121 @@ func (uc *UpstreamConfig) retireTransports() {
 // It does not retire DoT pools or HTTP/3 transports: active work may continue
 // and the resources remain usable. Use retireTransports before replacing them.
 func (uc *UpstreamConfig) closeTransports() {
-	if t := uc.transport; t != nil {
-		t.CloseIdleConnections()
+	uc.currentTransports().closeIdle()
+}
+
+// retire permanently closes the transports, cancelling their active DoT and
+// HTTP/3 requests.
+func (ts *upstreamTransports) retire() {
+	ts.closeIdle()
+	for _, p := range []*dotConnPool{ts.dotClientPool, ts.dotClientPool4, ts.dotClientPool6} {
+		if p != nil {
+			p.Close()
+		}
 	}
-	if t := uc.transport4; t != nil {
-		t.CloseIdleConnections()
+	// Unlike CloseIdleConnections, Close also cancels pending dials and active
+	// HTTP/3 requests, and prevents late requests from reviving the transport.
+	for _, rt := range []http.RoundTripper{ts.http3RoundTripper, ts.http3RoundTripper4, ts.http3RoundTripper6} {
+		if c, ok := rt.(interface{ Close() error }); ok {
+			_ = c.Close()
+		}
 	}
-	if t := uc.transport6; t != nil {
-		t.CloseIdleConnections()
+}
+
+// closeIdle closes the idle connections of the transports.
+func (ts *upstreamTransports) closeIdle() {
+	for _, t := range []*http.Transport{ts.transport, ts.transport4, ts.transport6} {
+		if t != nil {
+			t.CloseIdleConnections()
+		}
 	}
-	if p := uc.doqConnPool; p != nil {
-		p.CloseIdleConnections()
+	for _, p := range []*doqConnPool{ts.doqConnPool, ts.doqConnPool4, ts.doqConnPool6} {
+		if p != nil {
+			p.CloseIdleConnections()
+		}
 	}
-	if p := uc.doqConnPool4; p != nil {
-		p.CloseIdleConnections()
-	}
-	if p := uc.doqConnPool6; p != nil {
-		p.CloseIdleConnections()
-	}
-	if p := uc.dotClientPool; p != nil {
-		p.CloseIdleConnections()
-	}
-	if p := uc.dotClientPool4; p != nil {
-		p.CloseIdleConnections()
-	}
-	if p := uc.dotClientPool6; p != nil {
-		p.CloseIdleConnections()
+	for _, p := range []*dotConnPool{ts.dotClientPool, ts.dotClientPool4, ts.dotClientPool6} {
+		if p != nil {
+			p.CloseIdleConnections()
+		}
 	}
 	// http3RoundTripper is stored as http.RoundTripper but the concrete type
 	// (*http3.Transport) exposes CloseIdleConnections via this interface.
 	type idleCloser interface {
 		CloseIdleConnections()
 	}
-	for _, rt := range []http.RoundTripper{uc.http3RoundTripper, uc.http3RoundTripper4, uc.http3RoundTripper6} {
+	for _, rt := range []http.RoundTripper{ts.http3RoundTripper, ts.http3RoundTripper4, ts.http3RoundTripper6} {
 		if c, ok := rt.(idleCloser); ok {
 			c.CloseIdleConnections()
 		}
 	}
+}
+
+// defaultTransportDrainTime is how long replaced transports keep serving the
+// requests already on them when the upstream has no timeout.
+var defaultTransportDrainTime = 5 * time.Second
+
+// transportDrainTime is how long transports replaced after a query timeout
+// keep serving the requests already on them. A query's own deadline is the
+// upstream timeout, so when it has passed every request started before the
+// replacement has finished or failed on its own.
+func (uc *UpstreamConfig) transportDrainTime() time.Duration {
+	if uc.Timeout > 0 {
+		return time.Duration(uc.Timeout) * time.Millisecond
+	}
+	return defaultTransportDrainTime
+}
+
+// maxDrainingTransports bounds the replaced transports that drain at the same
+// time. Under sustained loss every query can time out and replace the
+// transports; past this bound the oldest are retired at once, so the number of
+// open transports does not grow with the query rate.
+const maxDrainingTransports = 2
+
+// drainingTransports is a replaced generation of transports that still finishes
+// the requests already on it.
+type drainingTransports struct {
+	ts    *upstreamTransports
+	timer *time.Timer
+}
+
+// drainTransports retires replaced transports after transportDrainTime instead
+// of at once, so the requests already on a healthy connection are not cancelled
+// because another query on it was slow. No new query uses them: the slots
+// already hold their replacements.
+func (uc *UpstreamConfig) drainTransports(ts *upstreamTransports) {
+	d := &drainingTransports{ts: ts}
+	uc.drainMu.Lock()
+	var evicted []*drainingTransports
+	if n := len(uc.draining) - maxDrainingTransports + 1; n > 0 {
+		evicted = append(evicted, uc.draining[:n]...)
+		uc.draining = append(uc.draining[:0:0], uc.draining[n:]...)
+	}
+	uc.draining = append(uc.draining, d)
+	d.timer = time.AfterFunc(uc.transportDrainTime(), func() {
+		if uc.removeDraining(d) {
+			d.ts.retire()
+		}
+	})
+	uc.drainMu.Unlock()
+	for _, e := range evicted {
+		e.timer.Stop()
+		e.ts.retire()
+	}
+}
+
+// removeDraining removes d from the draining transports, and reports whether it
+// was there. When it was not, retireTransports or a newer drain retired it.
+func (uc *UpstreamConfig) removeDraining(d *drainingTransports) bool {
+	uc.drainMu.Lock()
+	defer uc.drainMu.Unlock()
+	for i, x := range uc.draining {
+		if x == d {
+			uc.draining = append(uc.draining[:i:i], uc.draining[i+1:]...)
+			return true
+		}
+	}
+	return false
 }
 
 // SetupTransport initializes the network transport used to connect to upstream servers.
@@ -740,7 +890,19 @@ func (uc *UpstreamConfig) SetupTransport() {
 	// cleanup would leave active queries and late work owning orphaned resources.
 	// DoH and DoQ retain their existing cleanup semantics.
 	uc.retireTransports()
+	uc.buildTransports()
+}
 
+// replaceTransportsDraining replaces the transports like SetupTransport, but
+// lets the old ones finish the requests already on them (see drainTransports).
+func (uc *UpstreamConfig) replaceTransportsDraining() {
+	old := uc.currentTransports()
+	uc.buildTransports()
+	uc.drainTransports(old)
+}
+
+// buildTransports creates new transports in the upstream's slots.
+func (uc *UpstreamConfig) buildTransports() {
 	ips := uc.bootstrapIPs
 	switch uc.IPStack {
 	case IpStackV4:
@@ -749,10 +911,12 @@ func (uc *UpstreamConfig) SetupTransport() {
 		ips = uc.bootstrapIPs6
 	}
 
-	uc.transport = uc.newDOHTransport(ips)
-	uc.http3RoundTripper = uc.newDOH3Transport(ips)
-	uc.doqConnPool = uc.newDOQConnPool(ips)
-	uc.dotClientPool = uc.newDOTClientPool(ips)
+	ts := &upstreamTransports{
+		transport:         uc.newDOHTransport(ips),
+		http3RoundTripper: uc.newDOH3Transport(ips),
+		doqConnPool:       uc.newDOQConnPool(ips),
+		dotClientPool:     uc.newDOTClientPool(ips),
+	}
 	if uc.IPStack == IpStackSplit {
 		// Split picks the transport by query type, not a hard family limit:
 		// while a family is missing, its queries borrow the other family's
@@ -765,22 +929,29 @@ func (uc *UpstreamConfig) SetupTransport() {
 		if len(ips6) == 0 {
 			ips6 = ips4
 		}
-		uc.transport4 = uc.newDOHTransport(ips4)
-		uc.http3RoundTripper4 = uc.newDOH3Transport(ips4)
-		uc.doqConnPool4 = uc.newDOQConnPool(ips4)
-		uc.dotClientPool4 = uc.newDOTClientPool(ips4)
+		ts.transport4 = uc.newDOHTransport(ips4)
+		ts.http3RoundTripper4 = uc.newDOH3Transport(ips4)
+		ts.doqConnPool4 = uc.newDOQConnPool(ips4)
+		ts.dotClientPool4 = uc.newDOTClientPool(ips4)
 		if HasIPv6() {
-			uc.transport6 = uc.newDOHTransport(ips6)
-			uc.http3RoundTripper6 = uc.newDOH3Transport(ips6)
-			uc.doqConnPool6 = uc.newDOQConnPool(ips6)
-			uc.dotClientPool6 = uc.newDOTClientPool(ips6)
+			ts.transport6 = uc.newDOHTransport(ips6)
+			ts.http3RoundTripper6 = uc.newDOH3Transport(ips6)
+			ts.doqConnPool6 = uc.newDOQConnPool(ips6)
+			ts.dotClientPool6 = uc.newDOTClientPool(ips6)
 		} else {
-			uc.transport6 = uc.transport4
-			uc.http3RoundTripper6 = uc.http3RoundTripper4
-			uc.doqConnPool6 = uc.doqConnPool4
-			uc.dotClientPool6 = uc.dotClientPool4
+			ts.transport6 = ts.transport4
+			ts.http3RoundTripper6 = ts.http3RoundTripper4
+			ts.doqConnPool6 = ts.doqConnPool4
+			ts.dotClientPool6 = ts.dotClientPool4
 		}
 	}
+	uc.transportMu.Lock()
+	uc.transport, uc.http3RoundTripper, uc.doqConnPool, uc.dotClientPool = ts.transport, ts.http3RoundTripper, ts.doqConnPool, ts.dotClientPool
+	if uc.IPStack == IpStackSplit {
+		uc.transport4, uc.http3RoundTripper4, uc.doqConnPool4, uc.dotClientPool4 = ts.transport4, ts.http3RoundTripper4, ts.doqConnPool4, ts.dotClientPool4
+		uc.transport6, uc.http3RoundTripper6, uc.doqConnPool6, uc.dotClientPool6 = ts.transport6, ts.http3RoundTripper6, ts.doqConnPool6, ts.dotClientPool6
+	}
+	uc.transportMu.Unlock()
 }
 
 func (uc *UpstreamConfig) ensureSetupTransport() {
@@ -789,8 +960,23 @@ func (uc *UpstreamConfig) ensureSetupTransport() {
 	})
 	if uc.rebootstrap.CompareAndSwap(rebootstrapStarted, rebootstrapInProgress) {
 		uc.refreshIncompleteBootstrap()
-		uc.SetupTransport()
-		uc.rebootstrap.Store(rebootstrapNotStarted)
+		if uc.rebootstrapHard.Swap(false) {
+			uc.SetupTransport()
+		} else {
+			uc.replaceTransportsDraining()
+		}
+		uc.endReBootstrap()
+	}
+}
+
+// endReBootstrap ends a rebuild. A hard ReBootstrap that ran during the rebuild
+// found it in progress and could not start another one; its flag is still set.
+// Start it now, so the next query retires the transports at once instead of
+// the flag waiting for an unrelated query timeout.
+func (uc *UpstreamConfig) endReBootstrap() {
+	uc.rebootstrap.Store(rebootstrapNotStarted)
+	if uc.rebootstrapHard.Load() {
+		uc.rebootstrap.CompareAndSwap(rebootstrapNotStarted, rebootstrapStarted)
 	}
 }
 
@@ -828,15 +1014,33 @@ func (uc *UpstreamConfig) newDOHTransport(addrs []string) *http.Transport {
 	dialerTimeout := time.Duration(dialerTimeoutMs) * time.Millisecond
 	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		_, port, _ := net.SplitHostPort(addr)
+		pd := &ctrldnet.ParallelDialer{}
+		pd.Timeout = dialerTimeout
+		pd.KeepAlive = dialerTimeout
 		if uc.BootstrapIP != "" {
 			dialer := net.Dialer{Timeout: dialerTimeout, KeepAlive: dialerTimeout}
 			addr := net.JoinHostPort(uc.BootstrapIP, port)
 			Log(ctx, ProxyLogger.Load().Debug(), "sending doh request to: %s", addr)
-			return dialer.DialContext(ctx, network, addr)
+			conn, err := dialer.DialContext(ctx, network, addr)
+			if err == nil {
+				return conn, nil
+			}
+			// A pinned bootstrap IP of one family cannot be reached on a
+			// network that has only the other one, such as 76.76.2.22 on an
+			// IPv6-only network without CLAT (#752). Once the direct-IP
+			// fallback has fired, try the other Control D direct IPs too.
+			direct := uc.directFallbackIPsExcept(uc.BootstrapIP)
+			if len(direct) == 0 {
+				return nil, err
+			}
+			Log(ctx, ProxyLogger.Load().Debug().Err(err), "bootstrap IP failed, dialing direct IPs %v", direct)
+			conn, directErr := pd.DialContext(ctx, network, joinHostPorts(direct, port), ProxyLogger.Load())
+			if directErr != nil {
+				return nil, errors.Join(err, directErr)
+			}
+			Log(ctx, ProxyLogger.Load().Debug(), "sending doh request to: %s", conn.RemoteAddr())
+			return conn, nil
 		}
-		pd := &ctrldnet.ParallelDialer{}
-		pd.Timeout = dialerTimeout
-		pd.KeepAlive = dialerTimeout
 		conn, err := pd.DialContext(ctx, network, joinHostPorts(addrs, port), ProxyLogger.Load())
 		if err != nil {
 			direct := uc.directFallbackIPs()
@@ -859,7 +1063,7 @@ func (uc *UpstreamConfig) newDOHTransport(addrs []string) *http.Transport {
 	return transport
 }
 
-// Ping warms up the connection to DoH/DoH3 upstream.
+// Ping warms up the connection to a DoH, DoH3 or DoQ upstream.
 func (uc *UpstreamConfig) Ping() {
 	if err := uc.ping(); err != nil {
 		ProxyLogger.Load().Debug().Err(err).Msgf("upstream ping failed: %s", uc.Endpoint)
@@ -898,6 +1102,14 @@ func (uc *UpstreamConfig) ping() error {
 		return nil
 	}
 
+	warmUp := func(f func(context.Context) error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := f(ctx); err != nil {
+			ProxyLogger.Load().Debug().Err(err).Msgf("upstream warm-up failed: %s", uc.Endpoint)
+		}
+	}
+
 	for _, typ := range []uint16{dns.TypeA, dns.TypeAAAA} {
 		switch uc.Type {
 		case ResolverTypeDOH:
@@ -909,9 +1121,12 @@ func (uc *UpstreamConfig) ping() error {
 				return err
 			}
 		case ResolverTypeDOQ:
-			// For DoQ, we just ensure transport is set up by calling doqTransport
-			// DoQ doesn't use HTTP, so we can't ping it the same way
-			_ = uc.doqTransport(typ)
+			// DoQ has no HTTP request to send, so complete a handshake
+			// instead. A failure is not an upstream failure: the first
+			// query dials again.
+			if pool := uc.doqTransport(typ); pool != nil {
+				warmUp(pool.warmUp)
+			}
 		case ResolverTypeDOT:
 			// For DoT, we just ensure transport is set up by calling dotTransport
 			// DoT doesn't use HTTP, so we can't ping it the same way
@@ -951,6 +1166,8 @@ func (uc *UpstreamConfig) isNextDNS() bool {
 
 func (uc *UpstreamConfig) dohTransport(dnsType uint16) http.RoundTripper {
 	uc.ensureSetupTransport()
+	uc.transportMu.RLock()
+	defer uc.transportMu.RUnlock()
 	return transportByIpStack(uc.IPStack, dnsType, uc.transport, uc.transport4, uc.transport6)
 }
 
@@ -1067,6 +1284,19 @@ func (uc *UpstreamConfig) directFallbackIPs() []string {
 		return ips6
 	}
 	return append(ips4, ips6...)
+}
+
+// directFallbackIPsExcept is directFallbackIPs without ip, for an upstream
+// whose pinned bootstrap IP has already failed.
+func (uc *UpstreamConfig) directFallbackIPsExcept(ip string) []string {
+	direct := uc.directFallbackIPs()
+	out := direct[:0:0]
+	for _, d := range direct {
+		if d != ip {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 // joinHostPorts returns ips joined with port.

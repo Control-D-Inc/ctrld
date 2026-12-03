@@ -27,7 +27,7 @@ func TestLateSameEpochCallbacksCannotRestoreRemovedSource(t *testing.T) {
 			latest.Interface["ipsec0"] = major.Interface["ipsec0"]
 			// netmon ignores ipsec address changes on Darwin. Its major cache
 			// stays at A while B removes the source. These are OS-read seams.
-			networkChangeCurrentStateFn = func(*netmon.ChangeDelta) *netmon.State { return major }
+			networkChangeCurrentStateFn = func(*networkChangeDelta) *netmon.State { return major }
 			reads := 0
 			readNetworkSourceStateFn = func() (*netmon.State, error) { reads++; return latest, nil }
 			ctrld.SetDefaultLocalIPv4(net.ParseIP(initial))
@@ -37,13 +37,13 @@ func TestLateSameEpochCallbacksCannotRestoreRemovedSource(t *testing.T) {
 			networkChangeReconcileFn = func(*prog, uint64) { reconciled++ }
 			// B finishes before A's major callback even enters. A second, older
 			// minor callback also arrives late in that same cache epoch.
-			p.handleNetworkChange(&netmon.ChangeDelta{Monitor: mon, Old: major, New: latest}, false)
+			p.handleNetworkChange(&networkChangeDelta{Monitor: mon, Old: major, New: latest}, false)
 			olderMinor := *major
-			p.handleNetworkChange(&netmon.ChangeDelta{Monitor: mon, Old: major, New: &olderMinor}, false)
+			p.handleNetworkChange(&networkChangeDelta{Monitor: mon, Old: major, New: &olderMinor}, false)
 			if len(p.networkSourceState.InterfaceIPs["ipsec0"]) != 0 {
 				t.Fatal("late minor callback replaced current source validity")
 			}
-			p.handleNetworkChange(&netmon.ChangeDelta{Monitor: mon, Old: before, New: major}, true)
+			p.handleNetworkChange(&networkChangeDelta{Monitor: mon, Old: before, New: major}, true)
 			want := net.IP(nil)
 			if initial == "192.0.2.1" {
 				want = net.ParseIP(initial)
@@ -68,9 +68,9 @@ func TestMinorSourceReadFailureDoesNotSkipReconciliation(t *testing.T) {
 	next := *old
 	networkChangeValidInterfacesFn = func() map[string]struct{} { return map[string]struct{}{} }
 	calls := 0
-	networkChangeIgnoredInterceptFn = func(*prog, *netmon.ChangeDelta, time.Time) { calls++ }
+	networkChangeIgnoredInterceptFn = func(*prog, *networkChangeDelta, time.Time) { calls++ }
 	p := &prog{cfg: &ctrld.Config{}, dnsInterceptState: &interceptStateStub{}}
-	p.handleNetworkChange(&netmon.ChangeDelta{Monitor: mon, Old: old, New: &next}, false)
+	p.handleNetworkChange(&networkChangeDelta{Monitor: mon, Old: old, New: &next}, false)
 	if calls != 1 || p.networkSourceState != nil || !p.networkSourceReadFailed {
 		t.Fatal("source-read failure skipped reconciliation or treated unknown data as current")
 	}

@@ -17,6 +17,10 @@ func openLogFile(path string, flags int) (*os.File, error) {
 	return os.OpenFile(path, flags|syscall.O_NOFOLLOW, os.FileMode(0o600))
 }
 
+// restrictLogFile does nothing here: openLogFile creates each file with mode
+// 0600.
+func restrictLogFile(string) error { return nil }
+
 // hasLocalDnsServerRunning reports whether we are on Windows and having Dns server running.
 func hasLocalDnsServerRunning() bool { return false }
 

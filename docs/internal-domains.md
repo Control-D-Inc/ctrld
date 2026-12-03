@@ -226,6 +226,61 @@ config outright and could define an upstream `internal_0` that copies a
 generated one, which must not buy eligibility. The uninstall itself remains
 gated on the API confirming the device is gone.
 
+## Network Bound profiles
+
+The managed resolver configuration can carry `resolver.network_bound`. When it
+is `1`, the profile is enforced only while the endpoint is on the
+organization's network, which ctrld recognises by the Internal Domains above:
+
+- The endpoint is **on the network** when an interface that is up has a DNS
+  suffix (search domain) equal to, or below, one of the Internal Domains. Every
+  mode counts. A VPN interface counts too: a VPN that hands out an Internal
+  Domain puts the endpoint on that network.
+- The state is sticky and changes only on evidence. At startup it is decided by
+  the suffixes present then. When not enforcing, the first check that sees a
+  matching suffix starts enforcing. When enforcing, it stops only after a
+  network change (a new link or address, or a wake from sleep), and only if the
+  new network still shows no matching suffix 10 seconds later, which leaves
+  time for DHCP to publish the domain. Only that settle-time check decides: a
+  match on the check right after the change can be the old network's suffix
+  still in the table, so it does not confirm the change. A suffix that
+  disappears without a network change, or a failed read, changes nothing.
+- **Off the network**, every query goes to `upstream.os`, the network's own
+  resolvers, and nothing goes to Control D: the OS resolver's public fallback
+  (76.76.2.0), which it otherwise adds when the network hands out only private
+  resolvers, is not used. This also keeps Active Directory names off public
+  DNS. DNS interception stays installed; only the destination changes.
+  Policy rules do not choose the upstream then, but a Restricted listener
+  still refuses sources its policy does not allow.
+- If `network_bound` is `1` but the list is empty, there is nothing to detect
+  the network by, so ctrld enforces on every network and logs a warning. An
+  absent or `0` value changes nothing.
+
+Suffixes are read where each platform keeps them: on Windows the
+connection-specific suffix and the supplemental suffix list of every adapter
+that is up; on macOS the search domains of every resolver in `scutil --dns`,
+scoped and unscoped, and the match domain of each per-domain resolver
+(`domain : x`, which split-DNS VPNs such as Tailscale publish; the built-in
+`local` mDNS resolver is ignored); on Linux, for an interface ctrld sets DNS
+on, the `Domains=` of its systemd-networkd `.network` file and its DHCP lease,
+or its NetworkManager DHCP options, and for any other interface (a VPN
+tunnel) its systemd-resolved or NetworkManager domains. Linux never reads the
+search list or resolved domains of an interface ctrld configured: ctrld writes
+the search list it saw at start back with its own nameserver, so that copy
+keeps the office domain after the endpoint leaves. With none of those
+services running, `/etc/resolv.conf` is written by a DHCP client and its
+search list is used. FreeBSD uses the system resolver's search list.
+
+Suffixes are checked when the configuration is applied, on every network
+change and again after the 10-second settle time, when the macOS resolver
+table changes, and every 30 seconds. Each
+change of state is logged at info level (with the interface, never the
+domain), and the response cache and the OS DNS cache (Windows DNS Client,
+macOS mDNSResponder) are flushed so answers of the previous state are not
+served. A change of `network_bound` from the API applies on the next fetch
+without a reload. `ctrld status` prints the current state when Network Bound is
+on. Router and mobile builds ignore the field.
+
 ## Refresh
 
 `apiConfigReload` compares the stored `split_dns` against each fetch. Domains

@@ -3,9 +3,11 @@ package cli
 import (
 	"bytes"
 	"errors"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -153,7 +155,10 @@ func TestVerifyDownloadedVersion(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			bin := filepath.Join(t.TempDir(), "ctrld")
-			staged := bin + downloadBinSuffix
+			staged, err := stageNewBinary(bin, bytes.NewReader(data))
+			if err != nil {
+				t.Fatal(err)
+			}
 			var probed string
 			prev := binaryVersionFn
 			binaryVersionFn = func(path string) (string, error) {
@@ -173,7 +178,7 @@ func TestVerifyDownloadedVersion(t *testing.T) {
 			}
 			t.Cleanup(func() { binaryVersionFn = prev })
 
-			_, err := verifyDownloadedVersion(data, bin, "v1.5.7")
+			_, err = verifyDownloadedVersion(staged, "v1.5.7")
 			if tc.wantErr == "" && err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -183,10 +188,69 @@ func TestVerifyDownloadedVersion(t *testing.T) {
 			if probed != string(data) {
 				t.Errorf("probed content = %q, want the downloaded bytes", probed)
 			}
-			if _, err := os.Stat(staged); !errors.Is(err, os.ErrNotExist) {
-				t.Errorf("staged file left behind: %v", err)
-			}
 		})
+	}
+}
+
+// TestStageNewBinary checks the download is written where
+// selfupdate.CommitBinary looks for it, and that an oversized download is
+// refused without leaving a partial file behind.
+func TestStageNewBinary(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "ctrld")
+	staged, err := stageNewBinary(bin, strings.NewReader("new binary"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(filepath.Dir(bin), ".ctrld.new"); staged != want {
+		t.Errorf("staged at %q, want %q", staged, want)
+	}
+	if got, _ := os.ReadFile(staged); string(got) != "new binary" {
+		t.Errorf("staged content = %q", got)
+	}
+
+	big := io.LimitReader(zeroReader{}, maxDownloadBinarySize+1)
+	if _, err := stageNewBinary(bin, big); err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Fatalf("oversized download: err = %v, want a size error", err)
+	}
+	if _, err := os.Stat(staged); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("partial download left at %s: %v", staged, err)
+	}
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+// TestStagedUpgradeHoldsNoBinaryInMemory stages and installs a binary the
+// size of a real ctrld build and checks the heap does not grow by anything
+// close to its size. Reading the download into memory and handing it to
+// selfupdate.Apply grew it by about three times the binary size, which ran a
+// 256 MB EdgeRouter X out of memory.
+func TestStagedUpgradeHoldsNoBinaryInMemory(t *testing.T) {
+	stubBinaryVersion(t, "v1.5.7", nil)
+	const size = 24 << 20
+	bin := filepath.Join(t.TempDir(), "ctrld")
+	if err := os.WriteFile(bin, []byte("old binary"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	if _, err := stageNewBinary(bin, io.LimitReader(zeroReader{}, size)); err != nil {
+		t.Fatal(err)
+	}
+	(&binarySwitch{bin: bin, oldBin: bin + oldBinSuffix}).install("upgrade")
+	runtime.ReadMemStats(&after)
+
+	if grown := after.TotalAlloc - before.TotalAlloc; grown > size/4 {
+		t.Errorf("upgrade allocated %d bytes for a %d byte binary; it must not be held in memory", grown, size)
+	}
+	if st, err := os.Stat(bin); err != nil || st.Size() != size {
+		t.Errorf("installed binary: %v, size %v, want %d bytes", err, st, size)
 	}
 }
 
@@ -288,7 +352,10 @@ func TestBinarySwitchInstall(t *testing.T) {
 	}
 	sw := &binarySwitch{bin: bin, oldBin: bin + oldBinSuffix}
 
-	sw.install("rollback", []byte("v1.5.7 binary"))
+	if _, err := stageNewBinary(bin, strings.NewReader("v1.5.7 binary")); err != nil {
+		t.Fatal(err)
+	}
+	sw.install("rollback")
 
 	got, err := os.ReadFile(bin)
 	if err != nil {

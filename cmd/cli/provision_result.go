@@ -106,8 +106,8 @@ var provisionStageForCode = map[provisionFailureCode]provisionStage{
 
 // Exit codes are grouped by stage (input 20-29, bootstrap 30-39, listener
 // 40-49, service 50-59) so the exit code alone names the failed stage. 0-3
-// belong to "ctrld status" and 126 to the deactivation pin check; never
-// reuse those.
+// belong to "ctrld status" and 125 and 126 to the deactivation pin check;
+// never reuse those.
 var provisionExitCodeForCode = map[provisionFailureCode]int{
 	provisionCodeProvisionTokenMalformed: 21,
 	provisionCodeCustomHostnameInvalid:   22,

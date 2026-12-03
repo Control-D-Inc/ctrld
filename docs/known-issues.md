@@ -50,6 +50,33 @@ To isolate the signals, avoid running the log viewer in the same window as the d
 * **Window B:** Open a new SSH connection to run `ctrld log tail`.
 Because Window B has a different **Session ID** and **Process Group ID**, pressing `Ctrl+C` in Window B will not affect the process in Window A.
 
+## FreshTomato Issues
+
+### Upgrade Leaves the Service Stopped on Routers That Do Not Overcommit Memory
+
+**Issue**: On a router with `vm.overcommit_memory=2` and no swap, `ctrld upgrade` (or a self-upgrade from the dashboard) can leave the ctrld service stopped. Versions without the post-upgrade check still print `Upgrade successful - unknown version`, after `Failed to get new binary version error="running /jffs/controld/ctrld --version: signal: killed"`.
+
+**Status**: Workaround available
+
+**Description**: Mode 2 caps the memory the kernel promises to all processes at swap plus `overcommit_ratio` percent of RAM. A Go program reserves memory as it starts, and an upgrade starts several ctrld processes at once: the upgrade command, the new service, and a `--version` check. On a 256 MB router, such as a Netgear R7000 on FreshTomato, they can go over the cap. The kernel then refuses memory: the Go runtime exits with `fatal error: runtime: cannot allocate memory`, or a starting process is killed. Neither leaves a line in `dmesg`. Running three `ctrld --version` in parallel next to the running service reproduces it.
+
+With the post-upgrade check, the upgrade checks that the service keeps running after it becomes ready, restarts it once if it stopped, and rolls back otherwise. The FreshTomato service script also keeps ctrld's stderr in `/var/log/ctrld.err.log`, so a runtime error is not lost. Service scripts are written at install, so an existing install keeps the old script until ctrld is reinstalled.
+
+**Workarounds**:
+1. **Recommended**: Stop the service first, so only the upgrade's own processes run: `ctrld stop && ctrld upgrade prod`.
+2. **Alternative**: Allow overcommit while upgrading, then restore the setting:
+   ```shell
+   echo 0 > /proc/sys/vm/overcommit_memory
+   ctrld upgrade prod
+   echo 2 > /proc/sys/vm/overcommit_memory
+   ```
+
+**Affected Versions**: ctrld v1.5.x on FreshTomato routers with `vm.overcommit_memory=2`
+
+**Last Updated**: 11/30/2026
+
+---
+
 ## Windows Issues
 
 ### VPN `block-outside-dns` Breaks DNS When Using ctrld in DNS Mode

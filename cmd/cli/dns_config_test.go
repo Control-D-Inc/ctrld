@@ -86,6 +86,7 @@ func mdnsResolverEntry() dnsResolverEntry {
 	return dnsResolverEntry{
 		Order:     300000,
 		Flags:     "Request A records",
+		Domain:    "local",
 		Reachable: "Not Reachable",
 	}
 }

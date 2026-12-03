@@ -26,8 +26,8 @@ func TestReadConfigFileOnMobileFailsTheStartForABadFile(t *testing.T) {
 		writeDefaultConfig bool
 		wantMessage        string
 	}{
-		{"not TOML", notTOML, true, "failed to decode config file at line: 1, column: 12"},
-		{"not TOML, config.toml", notTOML, false, "failed to decode config file at line: 1, column: 12"},
+		{"not TOML", notTOML, true, "failed to decode config file at line: 1, column: 11"},
+		{"not TOML, config.toml", notTOML, false, "failed to decode config file at line: 1, column: 11"},
 		{"cannot be read", folder, true, "failed to decode config file: "},
 	}
 	for _, tc := range tests {

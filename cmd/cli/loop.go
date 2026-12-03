@@ -96,8 +96,9 @@ func (p *prog) checkDnsLoop() {
 	// needs the config key. Record the reference while the key is in hand.
 	reference := make(map[string]string)
 	p.loopMu.Lock()
-	for n, uc := range p.cfg.Upstream {
-		if p.um.isDown("upstream." + n) {
+	um := p.upstreamMonitorNow()
+	for n, uc := range p.upstreamConfigs() {
+		if um.isDown("upstream." + n) {
 			continue
 		}
 		// Do not send test query to external upstream.

@@ -1,13 +1,16 @@
 package cli
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/kardianos/service"
+	"github.com/rs/zerolog"
 )
 
 // fakeService implements the parts of service.Service that rollback uses. Any other
@@ -19,6 +22,9 @@ type fakeService struct {
 	stopCalls  int
 	statuses   []service.Status // consumed one per Status() call; the last repeats
 	statusErr  error
+	errAt      map[int]bool // Status() call numbers (from 0) that return an error
+	errFrom    int          // if > 0, every Status() call from this number on returns an error
+	calls      int
 	onStopCall func()
 }
 
@@ -31,8 +37,13 @@ func (f *fakeService) Stop() error {
 }
 
 func (f *fakeService) Status() (service.Status, error) {
+	n := f.calls
+	f.calls++
 	if f.statusErr != nil {
 		return service.StatusUnknown, f.statusErr
+	}
+	if f.errAt[n] || (f.errFrom > 0 && n >= f.errFrom) {
+		return service.StatusUnknown, errors.New("signal: killed")
 	}
 	if len(f.statuses) == 0 {
 		return service.StatusStopped, nil
@@ -138,6 +149,21 @@ func TestRemoveBinaryWithRetry(t *testing.T) {
 func TestBinaryVersion(t *testing.T) {
 	t.Run("reports the version", func(t *testing.T) {
 		t.Setenv(envFakeVersionOutput, "ctrld version dev-94fbd3f")
+		got, err := binaryVersion(os.Args[0])
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got != "dev-94fbd3f" {
+			t.Errorf("binaryVersion() = %q, want %q", got, "dev-94fbd3f")
+		}
+	})
+
+	t.Run("ignores stderr output", func(t *testing.T) {
+		// tailscale.com prints a warning with a stack trace to stderr in CI
+		// (GITHUB_ACTIONS or CI=true) when it gets a nil health tracker. Text
+		// on stderr must not become part of the version.
+		t.Setenv(envFakeVersionOutput, "ctrld version dev-94fbd3f")
+		t.Setenv(envFakeVersionStderr, "## WARNING: (non-fatal) nil health.Tracker (being strict in CI):\ngoroutine 12 [running]:")
 		got, err := binaryVersion(os.Args[0])
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -284,5 +310,172 @@ func TestRollbackToPreviousBinaryAbortsWhenStopFails(t *testing.T) {
 	// The executable of a process that may still be running must be left alone.
 	if _, err := os.Stat(bin); err != nil {
 		t.Errorf("binary was modified even though the stop failed: %v", err)
+	}
+}
+
+func TestServiceStayedUp(t *testing.T) {
+	prevSettle, prevPoll := upgradeSettleTime, upgradeSettlePollInterval
+	upgradeSettleTime, upgradeSettlePollInterval = 50*time.Millisecond, 5*time.Millisecond
+	t.Cleanup(func() { upgradeSettleTime, upgradeSettlePollInterval = prevSettle, prevPoll })
+
+	running, stopped := service.StatusRunning, service.StatusStopped
+	tests := []struct {
+		name         string
+		svc          *fakeService
+		restartOK    bool
+		want         bool
+		wantRestarts int
+	}{
+		{
+			name: "keeps running",
+			svc:  &fakeService{statuses: []service.Status{running}},
+			want: true,
+		},
+		{
+			// The R7000 case: ready, then refused memory a moment later while the
+			// upgrade's own processes were still running. One restart recovers it.
+			name:         "stops once and stays up after a restart",
+			svc:          &fakeService{statuses: []service.Status{running, stopped, stopped, running}},
+			restartOK:    true,
+			want:         true,
+			wantRestarts: 1,
+		},
+		{
+			name:         "stops again after the restart",
+			svc:          &fakeService{statuses: []service.Status{stopped}},
+			restartOK:    true,
+			want:         false,
+			wantRestarts: 1,
+		},
+		{
+			name:         "restart fails",
+			svc:          &fakeService{statuses: []service.Status{stopped}},
+			want:         false,
+			wantRestarts: 1,
+		},
+		{
+			// The Tomato status script prints "stopped" when its ps is refused
+			// memory. One such reading between running ones is not a stop.
+			name: "one stopped reading is not trusted",
+			svc:  &fakeService{statuses: []service.Status{running, stopped, running}},
+			want: true,
+		},
+		{
+			// An error between two stopped readings does not hide the stop.
+			name:         "stopped, unreadable, stopped",
+			svc:          &fakeService{statuses: []service.Status{stopped}, errAt: map[int]bool{1: true}},
+			want:         false,
+			wantRestarts: 1,
+		},
+		{
+			// A stop that can never be confirmed must not hang the upgrade. Past
+			// the deadline it counts as a stop, so the service is restarted; the
+			// unreadable status after that is not evidence of a stop.
+			name:         "stopped once, then unreadable forever",
+			svc:          &fakeService{statuses: []service.Status{stopped}, errFrom: 1},
+			restartOK:    true,
+			want:         true,
+			wantRestarts: 1,
+		},
+		{
+			// The status check is itself a process; failing to run it under
+			// memory pressure is not evidence that ctrld stopped.
+			name: "status unreadable",
+			svc:  &fakeService{statusErr: errors.New("signal: killed")},
+			want: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			restarts := 0
+			done := make(chan bool, 1)
+			go func() { done <- serviceStayedUp(tc.svc, func() bool { restarts++; return tc.restartOK }) }()
+			var got bool
+			select {
+			case got = <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("serviceStayedUp did not return")
+			}
+			if got != tc.want {
+				t.Errorf("serviceStayedUp() = %v, want %v", got, tc.want)
+			}
+			if restarts != tc.wantRestarts {
+				t.Errorf("restarted %d times, want %d", restarts, tc.wantRestarts)
+			}
+		})
+	}
+}
+
+// TestBinarySwitchFinish drives the decision install makes after the restart: a
+// service that becomes ready and then stops for good must be rolled back, and
+// must not be reported as a successful upgrade (the R7000 case).
+func TestBinarySwitchFinish(t *testing.T) {
+	prevSettle, prevPoll := upgradeSettleTime, upgradeSettlePollInterval
+	upgradeSettleTime, upgradeSettlePollInterval = 50*time.Millisecond, 5*time.Millisecond
+	t.Cleanup(func() { upgradeSettleTime, upgradeSettlePollInterval = prevSettle, prevPoll })
+	stubBinaryVersion(t, "v1.5.8", nil)
+	orig := mainLog.Load()
+	t.Cleanup(func() { mainLog.Store(orig) })
+
+	running, stopped := service.StatusRunning, service.StatusStopped
+	tests := []struct {
+		name         string
+		statuses     []service.Status
+		wantBin      string
+		wantLog      string
+		wantRestarts int
+		wantStops    int
+	}{
+		{
+			name:         "stays up",
+			statuses:     []service.Status{running},
+			wantBin:      "new",
+			wantLog:      "Upgrade successful - v1.5.8",
+			wantRestarts: 1,
+		},
+		{
+			name:         "stops after it became ready",
+			statuses:     []service.Status{stopped},
+			wantBin:      "previous",
+			wantLog:      "the new service stopped after it became ready",
+			wantRestarts: 3, // the restart, the one retry, and the restart on the restored binary
+			wantStops:    1,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger := zerolog.New(&buf)
+			mainLog.Store(&logger)
+
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "ctrld")
+			oldBin := bin + oldBinSuffix
+			if err := os.WriteFile(bin, []byte("new"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(oldBin, []byte("previous"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			sw := &binarySwitch{bin: bin, oldBin: oldBin, s: &fakeService{statuses: tc.statuses}, svcInstalled: true}
+			restarts, stops := 0, 0
+			sw.finish("upgrade", "v1.5.7",
+				func() bool { restarts++; return true },
+				func() error { stops++; return nil })
+
+			if got, _ := os.ReadFile(bin); string(got) != tc.wantBin {
+				t.Errorf("installed binary holds %q, want %q", got, tc.wantBin)
+			}
+			out := buf.String()
+			if !strings.Contains(out, tc.wantLog) {
+				t.Errorf("log has no %q:\n%s", tc.wantLog, out)
+			}
+			if tc.wantBin == "previous" && strings.Contains(out, "successful - v1.5.8") {
+				t.Errorf("a rolled-back upgrade was reported as successful:\n%s", out)
+			}
+			if restarts != tc.wantRestarts || stops != tc.wantStops {
+				t.Errorf("restarts=%d stops=%d, want %d and %d", restarts, stops, tc.wantRestarts, tc.wantStops)
+			}
+		})
 	}
 }

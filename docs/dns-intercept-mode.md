@@ -213,6 +213,20 @@ ctrld does the fallback itself, only where Windows would have:
 
 In Interface DNS mode Windows does its own fallback, so ctrld does not. On macOS, mDNSResponder resolves `.local` names before DNS, so no fallback is needed there.
 
+#### Source Address for VPN DNS Servers
+
+The Windows DNS Client sends a query from the adapter that lists the DNS server. A route lookup can pick a different source: with an IPsec tunnel that carries traffic by source address rather than by route (FortiClient IPsec, for example), the route to the corporate resolver leaves from the physical address and the tunnel never carries the query.
+
+So in Intercept mode, a query from ctrld to a server that a VPN adapter lists leaves from that adapter's address when the route would not. This covers VPN DNS, Internal Domain resolvers at the same address, and the OS resolver.
+
+- **Which servers:** only servers listed on an adapter that VPN DNS discovery finds (non-physical, up, with a routable address). LAN DNS on the physical adapter and public resolvers keep the route-selected source.
+- **Route already right:** when the route leaves from an adapter that lists the server, nothing is bound. Route-based VPNs (WireGuard, Tailscale, SSL VPNs) are unchanged.
+- **Address:** the adapter's first preferred address of the server's family. If the adapter has none, the route-selected source is used.
+- **No other path after the send leaves:** like the Windows DNS Client, ctrld does not resend from another path when the server doesn't reply. Behind an IPsec tunnel the physical path never reaches the server; it answers REFUSED, or a router's NXDOMAIN, within a millisecond. A no-reply is reported as it is, so ctrld tries the next VPN DNS server or fails closed.
+- **Fallback:** only when the send can't leave from the adapter's address at all (the address is no longer on the host, or no route leaves from it) is the query sent again from the route-selected source, as before the source was bound.
+- **Refresh:** the adapter addresses are read with VPN DNS discovery, on every network change.
+- **Log line** (debug): `VPN DNS server <server> on <adapter>: sending from <address>`.
+
 #### Known Caveats
 
 - **`nslookup` bypasses NRPT**: `nslookup.exe` uses its own DNS resolver implementation and does NOT go through the Windows DNS Client service, so it ignores NRPT rules entirely. Use `Resolve-DnsName` (PowerShell) or `ping` to verify DNS resolution through NRPT. This is a well-known Windows behavior, not a ctrld bug.
@@ -325,7 +339,7 @@ dig @127.0.0.1 example.com
 - **Split DNS for VPN internal domains**: In `--intercept-mode dns` mode, VPN search domains are auto-detected from virtual network adapters and forwarded to the VPN's DNS servers automatically. In `--intercept-mode hard` mode, VPN internal domains (e.g., `*.corp.local`) will NOT resolve unless configured as explicit upstream rules in ctrld's configuration.
 
 - **Tailscale Split DNS and App Connectors (macOS)**: The sandboxed Tailscale app keeps Split DNS routes with custom resolvers and App Connector domains inside its own resolver (`100.100.100.100`); they do not appear in `scutil --dns`. When a discovered resolver is Tailscale's, ctrld also reads Tailscale's route list from its LocalAPI (`/localapi/v0/dns-config`, Tailscale v1.98.0 or later) and routes those suffixes to `100.100.100.100`. The list is read on each VPN DNS refresh; after changing Split DNS or App Connectors, reconnect Tailscale to apply them. Names routed this way are resolved by the tailnet and not filtered by Control D, as in standard mode. If the LocalAPI is unavailable, only `scutil --dns` domains are used.
-  - **Loop guard**: a route is taken only when quad-100 can reach its resolvers without crossing pf's port-53 redirect. DoH and App Connector (peerAPI) resolvers always qualify. A plain port-53 resolver qualifies only on a Tailscale IPv4 address and only in non-exit mode, where the VPN DNS interface passthrough exists (section 9). Routes with any other resolver (public, LAN, IPv6, or any port-53 resolver in exit-node mode) keep going to Control D; routing them to quad-100 would loop back to ctrld.
+  - **Loop guard**: a route is taken only when quad-100 can reach its resolvers without crossing pf's port-53 redirect. DoH and App Connector (peerAPI) resolvers always qualify. A plain port-53 IPv4 resolver qualifies only in non-exit mode, where the VPN DNS interface passthrough exists (section 9), and only when its traffic leaves on the Tailscale interface: either a Tailscale address (100.64.0.0/10), or another address that the route table sends to the Tailscale interface, such as a cloud VPC resolver behind a subnet router. ctrld looks those up in the route table once per refresh, and again whenever the route table changes or the pf watchdog runs (every 30 seconds), so a subnet route withdrawn while the tunnel stays up (`--accept-routes=false`, or the subnet router stops advertising) moves the domain back to Control D instead of looping. Routes with any other resolver (one reached on the LAN or another interface, IPv6, or any port-53 resolver in exit-node mode) keep going to Control D; routing them to quad-100 would loop back to ctrld. The debug log names the skipped domains.
   - **Endpoint trust**: root-owned credentials are tried first (Standalone `/Library/Tailscale`, then `/var/run/tailscaled.socket`). The App Store extension is used last, and only when the process holding the `sameuserproof` file is named exactly `IPNExtension`, the file sits in a user's `Library/Group Containers/*.tailscale.ipn.macos/`, and the running process passes a Tailscale code-signature check.
   - **Failed reads**: a failed LocalAPI read (for example a 503 while Tailscale starts) keeps the last good route set while quad-100 is still discovered, and retries after 5 s, 15 s and 60 s, then stops until the next network change.
 

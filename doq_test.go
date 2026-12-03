@@ -13,6 +13,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -814,5 +815,95 @@ func TestDoQResolve_PreservesWrongQuestion(t *testing.T) {
 	}
 	if answer.Id != msg.Id {
 		t.Fatalf("transaction ID not restored: got %d, want %d", answer.Id, msg.Id)
+	}
+}
+
+// TestDoQWarmUp_HandshakeReusedByFirstQuery checks that warmUp completes a
+// handshake ahead of the first query and leaves that connection in the pool,
+// so the first query opens no new connection. ctrld runs this before it takes
+// over the DNS of the host; see prog.waitUpstreamWarmUp.
+func TestDoQWarmUp_HandshakeReusedByFirstQuery(t *testing.T) {
+	t.Parallel()
+
+	testCert := generateTestCertificate(t)
+	tlsConfig := &tls.Config{
+		Certificates: []tls.Certificate{testCert.tlsCert},
+		NextProtos:   []string{"doq"},
+		MinVersion:   tls.VersionTLS12,
+	}
+	listener, err := quic.ListenAddr("127.0.0.1:0", tlsConfig, nil)
+	if err != nil {
+		t.Fatalf("failed to create QUIC listener: %v", err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	server := &strictDoQServer{listener: listener, cert: testCert.cert, addr: listener.Addr().String()}
+	var accepted atomic.Int32
+	go func() {
+		for {
+			conn, err := listener.Accept(context.Background())
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			go server.handleConn(conn)
+		}
+	}()
+
+	uc := newStrictDoQUpstream(t, server.cert, server.addr, true)
+	host, _, _ := net.SplitHostPort(server.addr)
+	pool := newDOQConnPool(uc, []string{host})
+	t.Cleanup(pool.CloseIdleConnections)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := pool.warmUp(ctx); err != nil {
+		t.Fatalf("warmUp failed: %v", err)
+	}
+	// The server counts a connection when Accept returns, which can be just
+	// after the client finished its side of the handshake.
+	waitAccepted := func(want int32) int32 {
+		deadline := time.Now().Add(2 * time.Second)
+		for accepted.Load() < want && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		return accepted.Load()
+	}
+	if got := waitAccepted(1); got != 1 {
+		t.Fatalf("warmUp opened %d connections, want 1", got)
+	}
+	if got := len(pool.conns); got != 1 {
+		t.Fatalf("pool holds %d connections after warmUp, want 1", got)
+	}
+
+	msg := new(dns.Msg)
+	msg.SetQuestion("example.com.", dns.TypeA)
+	if _, err := pool.Resolve(ctx, msg); err != nil {
+		t.Fatalf("Resolve after warmUp failed: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := accepted.Load(); got != 1 {
+		t.Fatalf("first query opened a new connection (%d total), want it to reuse the warmed one", got)
+	}
+}
+
+// TestDoQWarmUp_HandshakeFailure checks that a handshake the client rejects
+// is reported and leaves nothing in the pool.
+func TestDoQWarmUp_HandshakeFailure(t *testing.T) {
+	t.Parallel()
+
+	server := newStrictDoQServer(t)
+	other := generateTestCertificate(t)
+	uc := newStrictDoQUpstream(t, other.cert, server.addr, true)
+	host, _, _ := net.SplitHostPort(server.addr)
+	pool := newDOQConnPool(uc, []string{host})
+	t.Cleanup(pool.CloseIdleConnections)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := pool.warmUp(ctx); err == nil {
+		t.Fatal("warmUp succeeded against a server with an untrusted certificate")
+	}
+	if got := len(pool.conns); got != 0 {
+		t.Fatalf("pool holds %d connections after a failed warmUp, want 0", got)
 	}
 }

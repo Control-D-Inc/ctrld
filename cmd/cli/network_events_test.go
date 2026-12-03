@@ -178,12 +178,12 @@ func newNetworkEventsHarness(t *testing.T, valid ...string) *networkEventsHarnes
 	}
 	networkChangeValidInterfacesFn = func() map[string]struct{} { return validSet }
 	networkChangeReconcileFn = func(_ *prog, _ uint64) { h.reconciled++ }
-	networkChangeIgnoredInterceptFn = func(_ *prog, _ *netmon.ChangeDelta, _ time.Time) { h.ignored++ }
+	networkChangeIgnoredInterceptFn = func(_ *prog, _ *networkChangeDelta, _ time.Time) { h.ignored++ }
 	return h
 }
 
 func (h *networkEventsHarness) handle(before, after *netmon.State, timeJumped bool) {
-	h.prog.handleNetworkChange(&netmon.ChangeDelta{Old: before, New: after, TimeJumped: timeJumped}, true)
+	h.prog.handleNetworkChange(&networkChangeDelta{Old: before, New: after, TimeJumped: timeJumped}, true)
 }
 
 // stubNetmonCache gives every callback of the harness one cache snapshot.
@@ -193,14 +193,14 @@ func (h *networkEventsHarness) stubNetmonCache(t *testing.T, cache *netmon.State
 	t.Helper()
 	oldCurrent, oldRead := networkChangeCurrentStateFn, readNetworkSourceStateFn
 	t.Cleanup(func() { networkChangeCurrentStateFn, readNetworkSourceStateFn = oldCurrent, oldRead })
-	networkChangeCurrentStateFn = func(*netmon.ChangeDelta) *netmon.State { return cache }
+	networkChangeCurrentStateFn = func(*networkChangeDelta) *netmon.State { return cache }
 	readNetworkSourceStateFn = func() (*netmon.State, error) { return cache, nil }
 }
 
 // handleMinor drives one minor callback. netmon puts the cached major snapshot
 // in Old, whatever the callback before it reported.
 func (h *networkEventsHarness) handleMinor(cache, after *netmon.State) {
-	h.prog.handleNetworkChange(&netmon.ChangeDelta{Monitor: netmon.NewStatic(), Old: cache, New: after}, false)
+	h.prog.handleNetworkChange(&networkChangeDelta{Monitor: netmon.NewStatic(), Old: cache, New: after}, false)
 }
 
 // interfaceEventsFor counts the journal events of one interface.
@@ -613,7 +613,7 @@ func Test_networkEventsSupersededSnapshotReportsTheOutcome(t *testing.T) {
 	stale, after := networkEventsAddressChange(t)
 
 	// netmon holds a newer snapshot than the one that this callback carries.
-	h.prog.handleNetworkChange(&netmon.ChangeDelta{Monitor: netmon.NewStatic(), Old: stale, New: after}, false)
+	h.prog.handleNetworkChange(&networkChangeDelta{Monitor: netmon.NewStatic(), Old: stale, New: after}, false)
 
 	transition := h.transitionEvent(t)
 	wantField(t, transition, "outcome", "snapshot_superseded")
@@ -692,17 +692,17 @@ func Test_networkEventsSupersededCallbackKeepsTheBaseline(t *testing.T) {
 	cache := stateB
 	oldCurrent := networkChangeCurrentStateFn
 	t.Cleanup(func() { networkChangeCurrentStateFn = oldCurrent })
-	networkChangeCurrentStateFn = func(*netmon.ChangeDelta) *netmon.State { return cache }
+	networkChangeCurrentStateFn = func(*networkChangeDelta) *netmon.State { return cache }
 	networkChangeReconcileFn = func(p *prog, _ uint64) {
 		h.reconciled++
 		ctrld.SetDefaultLocalIPv4(firstV4Of(p.networkSourceState, "en0"))
 	}
 	monitor := netmon.NewStatic()
 
-	h.prog.handleNetworkChange(&netmon.ChangeDelta{Monitor: monitor, Old: stateA, New: stateB}, true)
+	h.prog.handleNetworkChange(&networkChangeDelta{Monitor: monitor, Old: stateA, New: stateB}, true)
 	cache = stateC
-	h.prog.handleNetworkChange(&netmon.ChangeDelta{Monitor: monitor, Old: &netmon.State{}, New: stateA}, true)
-	h.prog.handleNetworkChange(&netmon.ChangeDelta{Monitor: monitor, Old: stateB, New: stateC}, true)
+	h.prog.handleNetworkChange(&networkChangeDelta{Monitor: monitor, Old: &netmon.State{}, New: stateA}, true)
+	h.prog.handleNetworkChange(&networkChangeDelta{Monitor: monitor, Old: stateB, New: stateC}, true)
 
 	if h.reconciled != 2 {
 		t.Fatalf("reconciles = %d, want 2: the late callback must not hide the change from B to C", h.reconciled)
@@ -754,8 +754,8 @@ func Test_networkEventsMajorAfterItsMinorKeepsItsChanges(t *testing.T) {
 			s3 := orderTestState("en0", "192.0.2.20/24", map[string][]string{"awdl0": {"fe80::2/64"}}, nil)
 			h.stubNetmonCache(t, s2)
 			monitor := netmon.NewStatic()
-			major := &netmon.ChangeDelta{Monitor: monitor, Old: s0, New: s2, TimeJumped: order == "minor_first_time_jumped"}
-			minor := &netmon.ChangeDelta{Monitor: monitor, Old: s2, New: s3}
+			major := &networkChangeDelta{Monitor: monitor, Old: s0, New: s2, TimeJumped: order == "minor_first_time_jumped"}
+			minor := &networkChangeDelta{Monitor: monitor, Old: s2, New: s3}
 			if order == "in_order" {
 				h.prog.handleNetworkChange(major, true)
 				h.prog.handleNetworkChange(minor, false)
@@ -788,13 +788,13 @@ func Test_networkEventsEpochChangeReportsAMinorChangeOnce(t *testing.T) {
 	cache := s0
 	oldCurrent, oldRead := networkChangeCurrentStateFn, readNetworkSourceStateFn
 	t.Cleanup(func() { networkChangeCurrentStateFn, readNetworkSourceStateFn = oldCurrent, oldRead })
-	networkChangeCurrentStateFn = func(*netmon.ChangeDelta) *netmon.State { return cache }
+	networkChangeCurrentStateFn = func(*networkChangeDelta) *netmon.State { return cache }
 	readNetworkSourceStateFn = func() (*netmon.State, error) { return cache, nil }
 	monitor := netmon.NewStatic()
 
-	h.prog.handleNetworkChange(&netmon.ChangeDelta{Monitor: monitor, Old: s0, New: s1}, false)
+	h.prog.handleNetworkChange(&networkChangeDelta{Monitor: monitor, Old: s0, New: s1}, false)
 	cache = s2
-	h.prog.handleNetworkChange(&netmon.ChangeDelta{Monitor: monitor, Old: s0, New: s2}, true)
+	h.prog.handleNetworkChange(&networkChangeDelta{Monitor: monitor, Old: s0, New: s2}, true)
 
 	if got := h.interfaceEventsFor(t, "ipsec0"); got != 1 {
 		t.Fatalf("ipsec0 interface events = %d, want 1", got)

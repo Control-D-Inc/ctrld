@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"sync"
@@ -43,6 +45,11 @@ const (
 	dns64WellKnownName = "ipv4only.arpa."
 	// dns64DiscoverTimeout bounds one background discovery attempt.
 	dns64DiscoverTimeout = 5 * time.Second
+	// dns64DiscoverRetryInterval is how soon a discovery whose query failed
+	// runs again. Right after a network change the OS resolver can still hold
+	// the previous network's nameservers, so the first query fails while the
+	// new network's resolver would answer a few seconds later.
+	dns64DiscoverRetryInterval = 5 * time.Second
 )
 
 // rfc7050WellKnown are the IPv4 addresses embedded in ipv4only.arpa AAAA
@@ -65,10 +72,33 @@ type dns64State struct {
 	prefix      netip.Prefix // discovered NAT64 prefix (/96)
 	discovering bool
 	generation  uint64
+	// classErrLogged reports that the log already holds a failed network
+	// class read for this network. A network change clears it.
+	classErrLogged bool
 }
 
 // dns64NetworkClassFn is a seam for tests.
 var dns64NetworkClassFn = currentDNS64NetworkClass
+
+// Seams for the reads of currentDNS64NetworkClass.
+var (
+	// dns64DefaultRouteInterfaceFn returns the default-route interface that
+	// netmon reports. On Windows, netmon reports the IPv4 default route only.
+	dns64DefaultRouteInterfaceFn = netmon.DefaultRouteInterface
+	// dns64IPv6DefaultRouteInterfaceFn returns the interface of the IPv6
+	// default route on a platform where netmon reports IPv4 only, else "".
+	dns64IPv6DefaultRouteInterfaceFn = ipv6DefaultRouteInterface
+	dns64InterfaceAddrsFn            = interfaceAddrsByName
+	dns64AllInterfaceAddrsFn         = net.InterfaceAddrs
+)
+
+func interfaceAddrsByName(name string) ([]net.Addr, error) {
+	iface, err := net.InterfaceByName(name)
+	if err != nil {
+		return nil, err
+	}
+	return iface.Addrs()
+}
 
 func addrFromNetAddr(a net.Addr) (netip.Addr, bool) {
 	var ip net.IP
@@ -114,20 +144,37 @@ func dns64NetworkClass(defaultRouteAddrs, allAddrs []net.Addr) (hasUsableIPv4, h
 	return hasUsableIPv4, hasCLAT
 }
 
+// dns64DefaultRouteInterface returns the interface that carries the default
+// route. On an IPv6-only network there is no IPv4 default route, and on
+// Windows netmon then reports no interface, so the IPv6 default route is used.
+func dns64DefaultRouteInterface() (string, error) {
+	name, err := dns64DefaultRouteInterfaceFn()
+	if err != nil {
+		return "", err
+	}
+	if name != "" {
+		return name, nil
+	}
+	name, err = dns64IPv6DefaultRouteInterfaceFn()
+	if err != nil {
+		return "", fmt.Errorf("no IPv4 default route, and the IPv6 default route could not be read: %w", err)
+	}
+	if name == "" {
+		return "", errors.New("no IPv4 or IPv6 default route interface")
+	}
+	return name, nil
+}
+
 func currentDNS64NetworkClass() (hasUsableIPv4, hasCLAT bool, err error) {
-	defaultRouteInterface, err := netmon.DefaultRouteInterface()
+	defaultRouteInterface, err := dns64DefaultRouteInterface()
 	if err != nil {
 		return false, false, err
 	}
-	iface, err := net.InterfaceByName(defaultRouteInterface)
+	defaultRouteAddrs, err := dns64InterfaceAddrsFn(defaultRouteInterface)
 	if err != nil {
-		return false, false, err
+		return false, false, fmt.Errorf("read the addresses of default-route interface %q: %w", defaultRouteInterface, err)
 	}
-	defaultRouteAddrs, err := iface.Addrs()
-	if err != nil {
-		return false, false, err
-	}
-	allAddrs, err := net.InterfaceAddrs()
+	allAddrs, err := dns64AllInterfaceAddrsFn()
 	if err != nil {
 		return false, false, err
 	}
@@ -264,14 +311,22 @@ func (p *prog) dns64Active() bool {
 
 	hasV4, hasCLAT, err := dns64NetworkClassFn()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if generation != s.generation {
-		return s.active
+		active := s.active
+		s.mu.Unlock()
+		return active
 	}
 	if err != nil {
 		s.active = false
+		logErr := !s.classErrLogged
+		s.classErrLogged = true
+		s.mu.Unlock()
+		if logErr {
+			journal(mainLog.Load().Warn()).Err(err).Msg("dns64: could not read the network class; AAAA synthesis stays off on this network")
+		}
 		return false
 	}
+	defer s.mu.Unlock()
 	if hasV4 || hasCLAT {
 		// Dual-stack or 464XLAT: the OS/CLAT handles IPv4 reachability;
 		// synthesis would be unnecessary (and on CLAT networks, harmful —
@@ -330,10 +385,11 @@ func (p *prog) resetDNS64State() {
 	p.dns64.active = false
 	p.dns64.prefix = netip.Prefix{}
 	p.dns64.discovering = false
+	p.dns64.classErrLogged = false
 	p.dns64.mu.Unlock()
 }
 
-func dns64RouteStateChanged(delta *netmon.ChangeDelta) bool {
+func dns64RouteStateChanged(delta *networkChangeDelta) bool {
 	if delta == nil || delta.Old == nil || delta.New == nil {
 		return true
 	}
@@ -344,9 +400,8 @@ func dns64RouteStateChanged(delta *netmon.ChangeDelta) bool {
 	if dns64StateHasCLAT(delta.Old) != dns64StateHasCLAT(delta.New) {
 		return true
 	}
-	iface := delta.New.DefaultRouteInterface
-	oldPrefixes := delta.Old.InterfaceIPs[iface]
-	newPrefixes := delta.New.InterfaceIPs[iface]
+	oldPrefixes := dns64RoutePrefixes(delta.Old)
+	newPrefixes := dns64RoutePrefixes(delta.New)
 	if len(oldPrefixes) != len(newPrefixes) {
 		return true
 	}
@@ -362,6 +417,67 @@ func dns64RouteStateChanged(delta *netmon.ChangeDelta) bool {
 	return false
 }
 
+// dns64RoutePrefixes returns the subnets that identify the network of the
+// default route. Without a default-route interface (on Windows, an IPv6-only
+// network has no IPv4 default route), the subnets of all interfaces are used,
+// so a move between two IPv6-only networks still counts as a change.
+//
+// Subnets, not addresses: a new temporary IPv6 address (RFC 8981) or a
+// changed host address in the same subnet is the same network, and resetting
+// there would drop a working NAT64 prefix until discovery runs again. Windows
+// reports a temporary address as a /128, so a host prefix that lies inside
+// another listed subnet is dropped too.
+// Link-local subnets (fe80::/10, 169.254.0.0/16) exist on every network, and
+// Windows adds 169.254.x.x when DHCPv4 gets no answer on an IPv6-only network,
+// so they do not identify a network either.
+func dns64RoutePrefixes(state *netmon.State) []netip.Prefix {
+	var addrs []netip.Prefix
+	if state.DefaultRouteInterface != "" {
+		addrs = state.InterfaceIPs[state.DefaultRouteInterface]
+	} else {
+		for _, ifacePrefixes := range state.InterfaceIPs {
+			addrs = append(addrs, ifacePrefixes...)
+		}
+	}
+	var subnets, hosts []netip.Prefix
+	for _, a := range addrs {
+		addr := a.Addr().Unmap()
+		if addr.IsLinkLocalUnicast() {
+			continue
+		}
+		subnet := netip.PrefixFrom(addr, a.Bits()).Masked()
+		if subnet.IsSingleIP() {
+			hosts = append(hosts, subnet)
+		} else {
+			subnets = append(subnets, subnet)
+		}
+	}
+	seen := make(map[netip.Prefix]struct{}, len(subnets)+len(hosts))
+	prefixes := make([]netip.Prefix, 0, len(subnets)+len(hosts))
+	add := func(p netip.Prefix) {
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			prefixes = append(prefixes, p)
+		}
+	}
+	for _, s := range subnets {
+		add(s)
+	}
+	for _, h := range hosts {
+		covered := false
+		for _, s := range subnets {
+			if s.Contains(h.Addr()) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			add(h)
+		}
+	}
+	return prefixes
+}
+
 func dns64StateHasCLAT(state *netmon.State) bool {
 	for _, prefixes := range state.InterfaceIPs {
 		for _, prefix := range prefixes {
@@ -373,7 +489,7 @@ func dns64StateHasCLAT(state *netmon.State) bool {
 	return false
 }
 
-func (p *prog) handleDNS64NetworkChange(delta *netmon.ChangeDelta, major bool) {
+func (p *prog) handleDNS64NetworkChange(delta *networkChangeDelta, major bool) {
 	if major || dns64RouteStateChanged(delta) {
 		p.resetDNS64State()
 	}
@@ -391,10 +507,33 @@ func (p *prog) storeDiscoveredNAT64Prefix(generation uint64, prefix netip.Prefix
 	return true
 }
 
+// dns64DiscoverResolveFn sends the discovery query through the OS resolver. A
+// test replaces it.
+var dns64DiscoverResolveFn = func(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
+	resolver, err := ctrld.NewResolver(osUpstreamConfig)
+	if err != nil {
+		return nil, fmt.Errorf("could not create OS resolver: %w", err)
+	}
+	return resolver.Resolve(ctx, msg)
+}
+
+// retryNAT64Discovery makes the next dns64Active call after
+// dns64DiscoverRetryInterval re-evaluate the network and discover again,
+// instead of waiting out the full dns64RecheckInterval.
+func (p *prog) retryNAT64Discovery(generation uint64) {
+	p.dns64.mu.Lock()
+	defer p.dns64.mu.Unlock()
+	if p.dns64.generation != generation {
+		return
+	}
+	p.dns64.checkedAt = time.Now().Add(dns64DiscoverRetryInterval - dns64RecheckInterval)
+}
+
 // discoverNAT64Prefix resolves ipv4only.arpa AAAA through the OS-discovered
 // resolvers (the network's own DNS64 resolver) and stores the derived
-// prefix. Runs in the background; failures leave synthesis inactive until
-// the next recheck window.
+// prefix. Runs in the background. A failed query is retried after
+// dns64DiscoverRetryInterval; an answer without a prefix leaves synthesis
+// inactive until the next recheck window.
 func (p *prog) discoverNAT64Prefix(generation uint64) {
 	defer func() {
 		p.dns64.mu.Lock()
@@ -406,16 +545,20 @@ func (p *prog) discoverNAT64Prefix(generation uint64) {
 	ctx, cancel := context.WithTimeout(context.Background(), dns64DiscoverTimeout)
 	defer cancel()
 
-	msg := new(dns.Msg)
-	msg.SetQuestion(dns64WellKnownName, dns.TypeAAAA)
-	resolver, err := ctrld.NewResolver(osUpstreamConfig)
-	if err != nil {
-		mainLog.Load().Debug().Err(err).Msg("dns64: could not create OS resolver for NAT64 discovery")
+	// The query goes to the OS resolver. Its nameservers can still be the
+	// previous network's (os_resolver_stale.go); retry once a read finds the
+	// new ones.
+	if p.holdStaleOSResolver() {
+		mainLog.Load().Debug().Msg("dns64: OS resolver nameservers predate the network change; retrying NAT64 prefix discovery later")
+		p.retryNAT64Discovery(generation)
 		return
 	}
-	answer, err := resolver.Resolve(ctx, msg)
+	msg := new(dns.Msg)
+	msg.SetQuestion(dns64WellKnownName, dns.TypeAAAA)
+	answer, err := dns64DiscoverResolveFn(ctx, msg)
 	if err != nil {
 		mainLog.Load().Debug().Err(err).Msg("dns64: NAT64 prefix discovery query failed")
+		p.retryNAT64Discovery(generation)
 		return
 	}
 	prefix, ok := nat64PrefixFromAnswer(answer)

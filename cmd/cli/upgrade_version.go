@@ -8,11 +8,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/Masterminds/semver/v3"
+	"github.com/minio/selfupdate"
 	"github.com/rs/zerolog"
 )
 
@@ -20,19 +22,13 @@ const (
 	upgradeChannelDev  = "dev"
 	upgradeChannelProd = "prod"
 
-	// downloadBinSuffix names the file a downloaded binary is staged in while
-	// its version is checked. It is appended after the full name
-	// (ctrld.exe_download on Windows), so the name keeps an extension and
-	// os/exec runs it as-is (see binaryVersion).
-	downloadBinSuffix = "_download"
-
 	// downloadProbeTimeout bounds the retries of the staged binary's version
 	// probe. It is shorter than upgradeStopTimeout: it only needs to outlast an
 	// antivirus scan of the new file, and a binary that cannot run on this
 	// host fails the same way on every try.
 	downloadProbeTimeout = 5 * time.Second
 
-	// maxDownloadBinarySize bounds how much of a download is read into memory.
+	// maxDownloadBinarySize bounds how much of a download is written to disk.
 	maxDownloadBinarySize = 256 << 20
 )
 
@@ -159,27 +155,71 @@ func (r upgradeRequest) describe() string {
 	return fmt.Sprintf("latest %s build", r.channel)
 }
 
-// verifyDownloadedVersion runs the downloaded binary and checks it reports
-// version want. It stages the binary next to bin, where the installed binary
-// is known to be executable.
+// stagedBinaryPath is where stageNewBinary writes the download: the path
+// selfupdate.CommitBinary renames over bin. Being next to bin, it is on the
+// same file system, and somewhere the installed binary is known to be
+// executable. On Windows it is .ctrld.exe.new, which keeps an extension, so
+// os/exec runs it as-is (see binaryVersion).
+func stagedBinaryPath(bin string) string {
+	return filepath.Join(filepath.Dir(bin), "."+filepath.Base(bin)+".new")
+}
+
+// stageNewBinary streams a downloaded binary from body to stagedBinaryPath
+// and returns that path.
+//
+// The download is never held in memory. selfupdate.Apply reads its whole
+// input into a buffer that grows as it reads, so handing it a download that
+// was itself read into memory held about three copies of the binary at once.
+// On a 256 MB router with no swap, an EdgeRouter X running the service, that
+// was enough for the upgrade to die with "fatal error: runtime: out of memory"
+// before anything changed.
+func stageNewBinary(bin string, body io.Reader) (string, error) {
+	staged := stagedBinaryPath(bin)
+	f, err := os.OpenFile(staged, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
+	if err != nil {
+		return "", fmt.Errorf("could not stage the downloaded binary: %w", err)
+	}
+	n, err := io.Copy(f, io.LimitReader(body, maxDownloadBinarySize+1))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil && n > maxDownloadBinarySize {
+		err = fmt.Errorf("downloaded binary is larger than %d bytes", maxDownloadBinarySize)
+	}
+	if err != nil {
+		removeStagedBinary(staged)
+		return "", err
+	}
+	return staged, nil
+}
+
+// commitStagedBinary replaces bin with the binary stageNewBinary wrote,
+// keeping the replaced one at oldBin. It is selfupdate.Apply without the read
+// into memory, and returns the same errors, including one RollbackError
+// reports when bin could not be put back.
+func commitStagedBinary(bin, oldBin string) error {
+	return selfupdate.CommitBinary(selfupdate.Options{TargetPath: bin, OldSavePath: oldBin})
+}
+
+// removeStagedBinary removes a staged download that will not be installed.
+// The removal is retried: on Windows, the image lock of a version probe is
+// released some time after the probe exits.
+func removeStagedBinary(staged string) {
+	if err := removeBinaryWithRetry(staged, upgradeStopTimeout); err != nil {
+		mainLog.Load().Warn().Err(err).Msg("Could not remove the staged download")
+	}
+}
+
+// verifyDownloadedVersion runs the staged download and checks it reports
+// version want.
 //
 // The download server serves the latest build for a parameter it does not
 // understand, so this check is what keeps "--version" from silently
 // installing the latest release instead of the requested one.
 //
-// Both the probe and the removal are retried: on Windows, an antivirus scan
-// can briefly block running a file that was just written, and the image lock
-// is released some time after the probe exits.
-func verifyDownloadedVersion(data []byte, bin, want string) (string, error) {
-	staged := bin + downloadBinSuffix
-	if err := os.WriteFile(staged, data, 0755); err != nil {
-		return "", fmt.Errorf("could not stage the downloaded binary: %w", err)
-	}
-	defer func() {
-		if err := removeBinaryWithRetry(staged, upgradeStopTimeout); err != nil {
-			mainLog.Load().Warn().Err(err).Msg("Could not remove the staged download")
-		}
-	}()
+// The probe is retried: on Windows, an antivirus scan can briefly block
+// running a file that was just written.
+func verifyDownloadedVersion(staged, want string) (string, error) {
 	got, err := binaryVersionWithRetry(staged, downloadProbeTimeout)
 	if err != nil {
 		return "", fmt.Errorf("downloaded binary does not run on this host: %w", err)

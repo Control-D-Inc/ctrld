@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"os/exec"
@@ -116,22 +117,203 @@ type upstreamForResult struct {
 	// upstreams. proxy() keeps this query out of the response cache so Client
 	// Connector's health check reaches the OS resolver on every poll.
 	zpaDNSEcho bool
+	// networkBound reports that the endpoint is off the network of a Network
+	// Bound profile, so every query goes to the OS resolver.
+	networkBound bool
+}
+
+// responseCache returns the response cache, or nil when caching is off, with
+// the serve-stale setting. A reload replaces the cache and p.cfg while the
+// listeners keep serving, so the read takes p.mu.
+func (p *prog) responseCache() (cache dnscache.Cacher, serveStale bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cfg != nil {
+		serveStale = p.cfg.Service.CacheServeStale
+	}
+	return p.cache, serveStale
+}
+
+// purgeCacheFor purges the response cache when domain is one of the cache
+// flush domains, and reports whether it did. A reload replaces the cache and
+// the flush domains, so the read takes p.mu.
+func (p *prog) purgeCacheFor(domain string) bool {
+	p.mu.Lock()
+	_, flush := p.cacheFlushDomainsMap[domain]
+	cache := p.cache
+	p.mu.Unlock()
+	if !flush || cache == nil {
+		return false
+	}
+	cache.Purge()
+	return true
 }
 
 func (p *prog) addCachedResponse(key dnscache.Key, answer *dns.Msg) {
 	ttl := ttlFromMsg(answer)
 	now := time.Now()
 	expired := now.Add(time.Duration(ttl) * time.Second)
-	if cachedTTL := p.cfg.Service.CacheTTLOverride; cachedTTL > 0 {
+	p.mu.Lock()
+	cache, cachedTTL, ttlMin, ttlMax := p.cache, 0, 0, 0
+	if p.cfg != nil {
+		cachedTTL = cacheLifetime(&p.cfg.Service, answer)
+		ttlMin, ttlMax = p.cfg.Service.CacheTTLMin, p.cfg.Service.CacheTTLMax
+	}
+	p.mu.Unlock()
+	if cache == nil {
+		return
+	}
+	if cachedTTL > 0 {
 		expired = now.Add(time.Duration(cachedTTL) * time.Second)
+	} else if bounded := boundCacheTTL(answer, ttl, ttlMin, ttlMax); bounded != ttl {
+		expired = now.Add(time.Duration(bounded) * time.Second)
 	}
 	setCachedAnswerTTL(answer, now, expired)
-	p.cache.Add(key, dnscache.NewValue(answer, expired))
+	cache.Add(key, dnscache.NewValue(answer, expired))
+}
+
+// cacheLifetime returns the configured cache lifetime of answer in seconds, or
+// 0 when the TTL of the answer applies. A negative answer (NXDOMAIN, or NOERROR
+// with no record of the asked type) takes cache_negative_ttl, and SERVFAIL takes
+// cache_servfail_ttl, then cache_negative_ttl. An answer whose option is not
+// set, and every positive answer, takes cache_ttl_override.
+func cacheLifetime(svc *ctrld.ServiceConfig, answer *dns.Msg) int {
+	if svc == nil || answer == nil {
+		return 0
+	}
+	switch {
+	case answer.Rcode == dns.RcodeServerFailure:
+		if svc.CacheServfailTTL > 0 {
+			return svc.CacheServfailTTL
+		}
+		if svc.CacheNegativeTTL > 0 {
+			return svc.CacheNegativeTTL
+		}
+	case answer.Rcode == dns.RcodeNameError,
+		answer.Rcode == dns.RcodeSuccess && isNoData(answer):
+		if svc.CacheNegativeTTL > 0 {
+			return svc.CacheNegativeTTL
+		}
+	}
+	return svc.CacheTTLOverride
+}
+
+// vpnDNSDefaultTTL is the cache lifetime of a VPN DNS answer with no record
+// TTL, and the longest a negative VPN DNS answer is cached when no cache_*
+// option sets its lifetime (see vpnDNSCacheLifetime).
+const vpnDNSDefaultTTL = 60 * time.Second
+
+// addVPNDNSCachedResponse caches answer, from a VPN DNS server, under the
+// cache key of every upstream, for vpnDNSCacheLifetime. Like addCachedResponse,
+// it sets the record TTLs to that lifetime, so the reply sent now does not
+// carry a TTL longer than ctrld keeps the answer.
+func (p *prog) addVPNDNSCachedResponse(cache dnscache.Cacher, req *dns.Msg, upstreams []string, answer *dns.Msg) {
+	now := time.Now()
+	expire := now.Add(p.vpnDNSCacheLifetime(answer))
+	setCachedAnswerTTL(answer, now, expire)
+	for _, upstream := range upstreams {
+		cache.Add(dnscache.NewKey(req, upstream), dnscache.NewValue(answer, expire))
+	}
+}
+
+// vpnDNSCacheLifetime returns how long an answer from a VPN DNS server is
+// cached. cache_negative_ttl, cache_servfail_ttl and cache_ttl_override apply
+// as they do to any other answer (see cacheLifetime). Without them the answer
+// is cached for its smallest record TTL, or vpnDNSDefaultTTL if it has no
+// record with a TTL, bounded by cache_ttl_min and cache_ttl_max (see
+// boundCacheTTL).
+//
+// A negative answer without a configured lifetime is cached for at most
+// vpnDNSDefaultTTL. Its SOA TTL is often an hour on corporate (Active
+// Directory) zones, the cache is not purged when a VPN connects or
+// disconnects, and an NXDOMAIN from a VPN DNS server is often transient: the
+// VPN is still bringing up its routes, or the host was just registered.
+func (p *prog) vpnDNSCacheLifetime(answer *dns.Msg) time.Duration {
+	p.mu.Lock()
+	configured, ttlMin, ttlMax := 0, 0, 0
+	if p.cfg != nil {
+		configured = cacheLifetime(&p.cfg.Service, answer)
+		ttlMin, ttlMax = p.cfg.Service.CacheTTLMin, p.cfg.Service.CacheTTLMax
+	}
+	p.mu.Unlock()
+	if configured > 0 {
+		return time.Duration(configured) * time.Second
+	}
+	ttl := vpnDNSDefaultTTL
+	if v, ok := minTTLFromMsg(answer); ok {
+		ttl = time.Duration(v) * time.Second
+	}
+	if isNegativeAnswer(answer) && ttl > vpnDNSDefaultTTL {
+		ttl = vpnDNSDefaultTTL
+	}
+	secs := boundCacheTTL(answer, uint32(ttl/time.Second), ttlMin, ttlMax)
+	// boundCacheTTL leaves an answer with no record alone, but here such an
+	// answer still gets vpnDNSDefaultTTL, which cache_ttl_max also bounds.
+	if ttlMax > 0 && int64(secs) > int64(ttlMax) {
+		secs = uint32(ttlMax)
+	}
+	return time.Duration(secs) * time.Second
+}
+
+// isNegativeAnswer reports whether answer is an NXDOMAIN, a NODATA (see
+// isNoData) or a SERVFAIL, the answers that cacheLifetime gives
+// cache_negative_ttl or cache_servfail_ttl.
+func isNegativeAnswer(answer *dns.Msg) bool {
+	switch answer.Rcode {
+	case dns.RcodeNameError, dns.RcodeServerFailure:
+		return true
+	case dns.RcodeSuccess:
+		return isNoData(answer)
+	}
+	return false
+}
+
+// isNoData reports whether a NOERROR answer has no record of the asked type
+// (RFC 2308 section 2.2): an empty answer section, or only a CNAME chain to a
+// name without that type. A CNAME or ANY question is answered by any record.
+func isNoData(answer *dns.Msg) bool {
+	if len(answer.Question) == 0 {
+		return len(answer.Answer) == 0
+	}
+	qtype := answer.Question[0].Qtype
+	if qtype == dns.TypeCNAME || qtype == dns.TypeANY {
+		return len(answer.Answer) == 0
+	}
+	for _, rr := range answer.Answer {
+		if rr.Header().Rrtype == qtype {
+			return false
+		}
+	}
+	return true
+}
+
+// boundCacheTTL applies cache_ttl_min and cache_ttl_max to ttl, the lifetime
+// that answer takes from its own records. A value of 0 or less leaves that bound
+// unset. cache_ttl_max applies to every answer with a record. cache_ttl_min
+// applies only to a positive answer (NOERROR, and not NODATA, see isNoData), so
+// that it does not keep a NXDOMAIN, NODATA or SERVFAIL for longer. When both
+// are set and cache_ttl_min is larger, cache_ttl_max wins.
+func boundCacheTTL(answer *dns.Msg, ttl uint32, ttlMin, ttlMax int) uint32 {
+	if answer == nil || len(answer.Answer)+len(answer.Ns) == 0 {
+		return ttl
+	}
+	positive := answer.Rcode == dns.RcodeSuccess && !isNoData(answer)
+	if ttlMin > 0 && positive && int64(ttl) < int64(ttlMin) {
+		ttl = uint32(min(int64(ttlMin), math.MaxUint32))
+	}
+	if ttlMax > 0 && int64(ttl) > int64(ttlMax) {
+		ttl = uint32(ttlMax)
+	}
+	return ttl
 }
 
 func (p *prog) cachedResponse(req *dns.Msg, upstream string, dns64Prefix netip.Prefix, dns64Active bool, now time.Time) (answer, stale *dns.Msg, hit, dns64Hit, dns64Bypass bool) {
+	cache, _ := p.responseCache()
+	if cache == nil {
+		return nil, nil, false, false, false
+	}
 	if dns64Active && dns64RequestAllowed(req) {
-		if cachedValue := p.cache.Get(dns64CacheKey(req, upstream, dns64Prefix)); cachedValue != nil {
+		if cachedValue := cache.Get(dns64CacheKey(req, upstream, dns64Prefix)); cachedValue != nil {
 			answer = cachedValue.Msg.Copy()
 			ctrld.SetCacheReply(answer, req, answer.Rcode)
 			if cachedValue.Expire.After(now) {
@@ -142,7 +324,7 @@ func (p *prog) cachedResponse(req *dns.Msg, upstream string, dns64Prefix netip.P
 		}
 	}
 
-	cachedValue := p.cache.Get(dnscache.NewKey(req, upstream))
+	cachedValue := cache.Get(dnscache.NewKey(req, upstream))
 	if cachedValue == nil {
 		return nil, stale, false, false, false
 	}
@@ -199,6 +381,7 @@ func (p *prog) serveDNS(listenerNum string) error {
 	}
 
 	handler := dns.HandlerFunc(func(w dns.ResponseWriter, m *dns.Msg) {
+		w = udpSizeResponseWriter{ResponseWriter: w, request: m}
 		// Before the semaphore: a returned query of ctrld's own must be answered
 		// even when every slot is held by the queries waiting for it.
 		if p.handleSelfQuery(w, m) {
@@ -257,8 +440,7 @@ func (p *prog) serveDNS(listenerNum string) error {
 			return
 		}
 
-		if _, ok := p.cacheFlushDomainsMap[domain]; ok && p.cache != nil {
-			p.cache.Purge()
+		if p.purgeCacheFor(domain) {
 			ctrld.Log(ctx, mainLog.Load().Debug(), "received query %q, local cache is purged", domain)
 		}
 		remoteIP, _, _ := net.SplitHostPort(w.RemoteAddr().String())
@@ -413,6 +595,28 @@ func (p *prog) upstreamFor(ctx context.Context, defaultUpstreamNum string, lc *c
 	res = &upstreamForResult{srcAddr: addr.String()}
 
 	defer func() {
+		// Network Bound profile, off the organization network: the profile is
+		// not in effect, so the query goes to the network's own resolvers.
+		// proxy() keeps it off Control D's public fallback (76.76.2.0). This
+		// runs after policy evaluation and leaves `matched` alone, because
+		// serveDNS also reads it as the source authorization of a Restricted
+		// listener.
+		//
+		// Control D's verify domain is ctrld's own check that the Control D
+		// upstream answers, not a lookup of the user's. It keeps going to
+		// Control D: the start self-check resolves it through the listener,
+		// and the OS resolver answers it with no address, so off the network
+		// every `ctrld start` failed its self-check (exit 53) and rolled the
+		// install back.
+		if p.networkBound.bypass() && !ctrld.IsControlDVerifyDomain(domain) {
+			res.upstreams = nil
+			res.matched = matched
+			res.matchedPolicy = networkBoundPolicyName
+			res.matchedNetwork = matchedNetwork
+			res.matchedRule = matchedRule
+			res.networkBound = true
+			return
+		}
 		// Zscaler Private Access: under macOS Intercept Mode, pf routes Client
 		// Connector's health-check query for zpaDNSEchoDomain into ctrld, which
 		// answers it from the Control D upstream. Client Connector never sees the
@@ -488,11 +692,14 @@ func (p *prog) upstreamFor(ctx context.Context, defaultUpstreamNum string, lc *c
 		sourceIP = addr.IP
 	}
 
+	p.mu.Lock()
+	networks := p.cfg.Network
+	p.mu.Unlock()
 networkRules:
 	for _, rule := range lc.Policy.Networks {
 		for source, targets := range rule {
 			networkNum := strings.TrimPrefix(source, "network.")
-			nc := p.cfg.Network[networkNum]
+			nc := networks[networkNum]
 			if nc == nil {
 				continue
 			}
@@ -658,7 +865,8 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 
 	var staleAnswer *dns.Msg
 	upstreams := req.ufr.upstreams
-	serveStaleCache := p.cache != nil && p.cfg.Service.CacheServeStale
+	cache, serveStale := p.responseCache()
+	serveStaleCache := cache != nil && serveStale
 	upstreamConfigs := p.upstreamConfigsFromUpstreamNumbers(upstreams)
 
 	// Inverse queries must not be cached:
@@ -671,8 +879,13 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 	// reconnect: an answer cached while ZPA was disconnected would otherwise
 	// outlive InitializeOsResolver() and keep Private Access disabled until the
 	// entry's TTL (or Service.CacheTTLOverride) expired.
-	cacheable := p.cache != nil && req.msg.Question[0].Qtype != dns.TypePTR && !req.ufr.zpaDNSEcho
-	if req.ufr.zpaDNSEcho {
+	//
+	// Nor must the NAT64 prefix discovery lookup: its answer belongs to the
+	// network the host is on, and a cached one would outlive a move to another
+	// network.
+	nat64Discovery := isNAT64DiscoveryQuery(req.msg)
+	cacheable := cache != nil && req.msg.Question[0].Qtype != dns.TypePTR && !req.ufr.zpaDNSEcho && !nat64Discovery
+	if req.ufr.zpaDNSEcho || nat64Discovery {
 		serveStaleCache = false
 	}
 
@@ -683,10 +896,10 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 		// However, on Active Directory Domain Controller, where it has local DNS server
 		// running and listening on local addresses, these local addresses must be used
 		// as nameservers, so queries for ADDC could be resolved as expected.
-		if p.isAdDomainQuery(req.msg) && p.hasLocalDNS {
+		if adDomain, hasLocalDNS := p.activeDirectory(); hasLocalDNS && isAdDomain(adDomain, req.msg) {
 			ctrld.Log(ctx, mainLog.Load().Debug(),
 				"AD domain query detected for %s in domain %s, using local DNS server",
-				req.msg.Question[0].Name, p.adDomain)
+				req.msg.Question[0].Name, adDomain)
 			upstreamConfigs = []*ctrld.UpstreamConfig{localUpstreamConfig}
 			upstreams = []string{upstreamOSLocal}
 		}
@@ -704,7 +917,26 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 	// lanHostnameQuery marks a LAN hostname lookup that may take the NetBIOS/mDNS
 	// fallback when the OS resolver answers NXDOMAIN (issue #674).
 	lanHostnameQuery := false
-	if req.ufr.matched {
+	if req.ufr.networkBound {
+		// Off the network of a Network Bound profile nothing goes to Control
+		// D: the OS resolver must not add its public fallback (76.76.2.0),
+		// which a home router that hands out only its own address would
+		// otherwise trigger for every query, in plaintext. The mark also
+		// covers Active Directory names. The LAN classification below still
+		// runs, so PTR and LAN hostname lookups keep their own handling.
+		ctx = ctrld.LanQueryCtx(ctx)
+		ctrld.Log(ctx, mainLog.Load().Debug(), "%s -> %v", req.ufr.matchedPolicy, upstreams)
+	}
+	if nat64Discovery {
+		// The host learns the NAT64 prefix from the network's DNS64 resolver
+		// (RFC 7050), and Control D does not synthesize. Answered by Control
+		// D, the lookup returns no address and macOS does not start its CLAT
+		// on an IPv6-only network.
+		upstreams = []string{upstreamOS}
+		upstreamConfigs = []*ctrld.UpstreamConfig{osUpstreamConfig}
+		ctx = ctrld.LanQueryCtx(ctx)
+		ctrld.Log(ctx, mainLog.Load().Debug(), "NAT64 prefix discovery lookup, using upstreams: %v", upstreams)
+	} else if req.ufr.matched && !req.ufr.networkBound {
 		ctrld.Log(ctx, mainLog.Load().Debug(), "%s, %s, %s -> %v", req.ufr.matchedPolicy, req.ufr.matchedNetwork, req.ufr.matchedRule, upstreams)
 		// A rule sending an Active Directory name to the OS resolver (the
 		// auto-added AD split rule, or an operator's equivalent) is a LAN
@@ -748,6 +980,8 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 			upstreamConfigs = []*ctrld.UpstreamConfig{osUpstreamConfig}
 			ctx = ctrld.LanQueryCtx(ctx)
 			ctrld.Log(ctx, mainLog.Load().Debug(), "lan hostname lookup, using upstreams: %v", upstreams)
+		case req.ufr.networkBound:
+			// Logged above.
 		default:
 			ctrld.Log(ctx, mainLog.Load().Debug(), "no explicit policy matched, using default routing -> %v", upstreams)
 		}
@@ -781,6 +1015,8 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 		}
 	}
 
+	// vpnRouteUnreachable: see vpn_route_outage.go.
+	vpnRouteUnreachable := false
 	// VPN DNS split routing (only in dns-intercept mode).
 	//
 	// An Internal Domain with explicit resolvers is skipped here: the
@@ -815,13 +1051,7 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 					p.vpnDNS.VPNDNSReachable()
 					ctrld.Log(ctx, mainLog.Load().Debug(), "VPN DNS query successful")
 					if cacheable {
-						ttl := 60 * time.Second
-						if len(answer.Answer) > 0 {
-							ttl = time.Duration(answer.Answer[0].Header().Ttl) * time.Second
-						}
-						for _, upstream := range upstreams {
-							p.cache.Add(dnscache.NewKey(req.msg, upstream), dnscache.NewValue(answer, time.Now().Add(ttl)))
-						}
+						p.addVPNDNSCachedResponse(cache, req.msg, upstreams, answer)
 					}
 					return &proxyResponse{answer: answer}
 				}
@@ -843,6 +1073,7 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 			}
 
 			ctrld.Log(ctx, mainLog.Load().Debug(), "All VPN DNS servers failed, falling back to normal upstreams")
+			vpnRouteUnreachable = gotTransportFailure && holdVPNRouteNegativeFn()
 		}
 	}
 
@@ -927,6 +1158,12 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 		return dnsResolver.Resolve(resolveCtx, msg)
 	}
 	resolve := func(upstream string, upstreamConfig *ctrld.UpstreamConfig, msg *dns.Msg) *dns.Msg {
+		// See os_resolver_stale.go. Not a failure of the OS resolver, so the
+		// monitor does not count it.
+		if upstream == upstreamOS && p.holdStaleOSResolver() {
+			ctrld.Log(ctx, mainLog.Load().Debug(), "OS resolver nameservers predate the network change; not sending the query to them")
+			return nil
+		}
 		if upstreamConfig.UpstreamSendClientInfo() && req.ci != nil {
 			ctrld.Log(ctx, mainLog.Load().Debug(), "including client info with the request")
 			ctx = context.WithValue(ctx, ctrld.ClientInfoCtxKey{}, req.ci)
@@ -936,7 +1173,7 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 		// reset is not used here, because it also stops the failure count for
 		// one second, and the failures already in flight must still count.
 		if answer != nil {
-			p.um.noteSuccess(upstream)
+			p.upstreamMonitorNow().noteSuccess(upstream)
 			return answer
 		}
 
@@ -955,16 +1192,20 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 
 		// increase failure count when there is no answer
 		// rehardless of what kind of error we get
-		p.um.increaseFailureCount(upstream)
+		p.upstreamMonitorNow().increaseFailureCount(upstream)
 
 		if err != nil {
-			// For timeout error (i.e: context deadline exceed), force re-bootstrapping.
+			// For timeout error (i.e: context deadline exceed), re-bootstrap.
+			// One slow answer does not mean the connection is broken, so the
+			// other queries already on it are left to finish.
 			var e net.Error
 			if errors.As(err, &e) && e.Timeout() {
-				upstreamConfig.ReBootstrap()
+				upstreamConfig.ReBootstrapAfterTimeout()
 			}
-			// For network error, turn ipv6 off if enabled.
-			if ctrld.HasIPv6() && (errUrlNetworkError(err) || errNetworkError(err)) {
+			// Turn IPv6 off only when an IPv6 dial failed. An IPv4 failure
+			// says nothing about IPv6, and on an IPv6-only network it would
+			// switch off the only family that works (#752, #642).
+			if ctrld.HasIPv6() && errIPv6NetworkError(err) {
 				ctrld.DisableIPv6()
 			}
 		}
@@ -998,9 +1239,9 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 			// would otherwise pay its timeout before the network fallback runs.
 			// Nothing else marks a generated resolver up again, so skipping it
 			// starts a background re-check that does.
-			if internalFallback && p.um.isDown(upstreams[n]) {
+			if internalFallback && p.upstreamMonitorNow().isDown(upstreams[n]) {
 				ctrld.Log(ctx, mainLog.Load().Debug(), "internal domain resolver %s is down, skipping it", upstreams[n])
-				p.internalDomainProbes.probe(p.um, upstreams[n], upstreamConfig, req.msg)
+				p.internalDomainProbes.probe(p.upstreamMonitorNow(), upstreams[n], upstreamConfig, req.msg)
 				continue
 			}
 			answer := resolve(upstreams[n], upstreamConfig, req.msg)
@@ -1052,6 +1293,10 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 				}
 			}
 
+			if vpnRouteUnreachable && isNegativeAnswer(answer) {
+				return p.holdVPNRouteNegative(ctx, req, upstreams, upstreams[n], answer)
+			}
+
 			// set compression, as it is not set by default when unpacking
 			answer.Compress = true
 
@@ -1070,7 +1315,7 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 			answer, synthesizedPrefix = p.maybeDNS64(ctx, req.msg, answer, func(aReq *dns.Msg) *dns.Msg {
 				key := dnscache.NewKey(aReq, upstreams[n])
 				if cacheable {
-					if cachedValue := p.cache.Get(key); cachedValue != nil {
+					if cachedValue := cache.Get(key); cachedValue != nil {
 						now := time.Now()
 						if cachedValue.Expire.After(now) {
 							cached := cachedValue.Msg.Copy()
@@ -1155,7 +1400,7 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 	if p.internalDomainExplicitUpstreams(upstreams) {
 		ctrld.Log(ctx, mainLog.Load().Debug(), "internal domain resolvers unreachable; not using the OS resolver catch all")
 	} else if p.leakOnUpstreamFailure() {
-		if p.um.countHealthy(upstreams) == 0 {
+		if p.upstreamMonitorNow().countHealthy(upstreams) == 0 {
 			p.recoveryCancelMu.Lock()
 			if p.recoveryCancel == nil {
 				var reason RecoveryReason
@@ -1186,6 +1431,9 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 				ctrld.Log(ctx, mainLog.Load().Debug(), "active directory domain lookup, skipping public DNS")
 			}
 			answer := resolve(upstreamOS, osUpstreamConfig, req.msg)
+			if answer != nil && vpnRouteUnreachable && isNegativeAnswer(answer) {
+				return p.holdVPNRouteNegative(ctx, req, upstreams, upstreamOS, answer)
+			}
 			if answer != nil {
 				ctrld.Log(ctx, mainLog.Load().Debug(), "OS resolver retry query successful")
 				res.answer = answer
@@ -1207,6 +1455,10 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 		return res
 	}
 
+	if vpnRouteUnreachable {
+		return p.holdVPNRouteNegative(ctx, req, upstreams, "", nil)
+	}
+
 	p.countFailedClientQuery(upstreams)
 	answer := new(dns.Msg)
 	answer.SetRcode(req.msg, dns.RcodeServerFailure)
@@ -1226,35 +1478,70 @@ func (p *prog) countFailedClientQuery(upstreams []string) {
 }
 
 func (p *prog) upstreamsAndUpstreamConfigForPtr(upstreams []string, upstreamConfigs []*ctrld.UpstreamConfig) ([]string, []*ctrld.UpstreamConfig) {
-	if len(p.localUpstreams) > 0 {
-		tmp := make([]string, 0, len(p.localUpstreams)+len(upstreams))
-		tmp = append(tmp, p.localUpstreams...)
+	p.mu.Lock()
+	localUpstreams := p.localUpstreams
+	p.mu.Unlock()
+	if len(localUpstreams) > 0 {
+		tmp := make([]string, 0, len(localUpstreams)+len(upstreams))
+		tmp = append(tmp, localUpstreams...)
 		tmp = append(tmp, upstreams...)
 		return tmp, p.upstreamConfigsFromUpstreamNumbers(tmp)
 	}
 	return append([]string{upstreamOS}, upstreams...), append([]*ctrld.UpstreamConfig{privateUpstreamConfig}, upstreamConfigs...)
 }
 
+// upstreamConfigs returns the upstreams of the running config. A reload
+// replaces p.cfg while the listeners keep serving, so the read takes p.mu. The
+// map is not changed once it is published.
+func (p *prog) upstreamConfigs() map[string]*ctrld.UpstreamConfig {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cfg == nil {
+		return nil
+	}
+	return p.cfg.Upstream
+}
+
 func (p *prog) upstreamConfigsFromUpstreamNumbers(upstreams []string) []*ctrld.UpstreamConfig {
+	configs := p.upstreamConfigs()
 	upstreamConfigs := make([]*ctrld.UpstreamConfig, 0, len(upstreams))
 	for _, upstream := range upstreams {
 		upstreamNum := strings.TrimPrefix(upstream, upstreamPrefix)
-		upstreamConfigs = append(upstreamConfigs, p.cfg.Upstream[upstreamNum])
+		upstreamConfigs = append(upstreamConfigs, configs[upstreamNum])
 	}
 	return upstreamConfigs
 }
 
 func (p *prog) isAdDomainQuery(msg *dns.Msg) bool {
-	if p.adDomain == "" {
+	adDomain, _ := p.activeDirectory()
+	return isAdDomain(adDomain, msg)
+}
+
+// isAdDomain reports whether the question of msg is in the Active Directory
+// domain adDomain.
+func isAdDomain(adDomain string, msg *dns.Msg) bool {
+	if adDomain == "" {
 		return false
 	}
 	cDomainName := canonicalName(msg.Question[0].Name)
-	return dns.IsSubDomain(p.adDomain, cDomainName)
+	return dns.IsSubDomain(adDomain, cDomainName)
 }
 
-// canonicalName returns canonical name from FQDN with "." trimmed.
+// activeDirectory returns the Active Directory domain and whether a local DNS
+// server runs. A reload sets them while the listeners keep serving, so the
+// read takes p.mu.
+func (p *prog) activeDirectory() (domain string, hasLocalDNS bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.adDomain, p.hasLocalDNS
+}
+
+// canonicalName returns a canonical name from an FQDN, preserving the root zone ".".
 func canonicalName(fqdn string) string {
 	q := strings.TrimSpace(fqdn)
+	if q == "." {
+		return q
+	}
 	q = strings.TrimSuffix(q, ".")
 	// https://datatracker.ietf.org/doc/html/rfc4343
 	q = strings.ToLower(q)
@@ -1356,14 +1643,43 @@ func setCachedAnswerTTL(answer *dns.Msg, now, expiredTime time.Time) {
 	}
 }
 
+// ttlFromMsg returns the cache lifetime of msg in seconds: the smallest TTL of
+// the records that setCachedAnswerTTL rewrites, so that no record is served
+// with a TTL longer than the upstream gave it. In a CNAME chain the alias TTL
+// is often much longer than the TTL of the address records. For a negative
+// answer the SOA MINIMUM field also bounds the lifetime (RFC 2308 section 5).
+// It returns 0 if msg has no such record.
 func ttlFromMsg(msg *dns.Msg) uint32 {
+	ttl, _ := minTTLFromMsg(msg)
+	return ttl
+}
+
+// minTTLFromMsg is ttlFromMsg, and also reports whether msg has a record that
+// gives a TTL.
+func minTTLFromMsg(msg *dns.Msg) (uint32, bool) {
+	var ttl uint32
+	found := false
+	use := func(v uint32) {
+		if !found || v < ttl {
+			ttl = v
+		}
+		found = true
+	}
 	for _, rr := range msg.Answer {
-		return rr.Header().Ttl
+		use(rr.Header().Ttl)
 	}
 	for _, rr := range msg.Ns {
-		return rr.Header().Ttl
+		use(rr.Header().Ttl)
+		if soa, ok := rr.(*dns.SOA); ok && len(msg.Answer) == 0 {
+			use(soa.Minttl)
+		}
 	}
-	return 0
+	for _, rr := range msg.Extra {
+		if rr.Header().Rrtype != dns.TypeOPT {
+			use(rr.Header().Ttl)
+		}
+	}
+	return ttl, found
 }
 
 func needLocalIPv6Listener(interceptMode string) bool {
@@ -1984,8 +2300,8 @@ func FlushDNSCache() error {
 
 // networkChangeCallback fences even callbacks already dispatched by netmon
 // when Close begins. The monitor does not track those callback goroutines.
-func (p *prog) networkChangeCallback(fn netmon.ChangeFunc) netmon.ChangeFunc {
-	return func(delta *netmon.ChangeDelta) {
+func (p *prog) networkChangeCallback(fn networkChangeFunc) networkChangeFunc {
+	return func(delta *networkChangeDelta) {
 		if !p.beginNetworkActivity() {
 			return
 		}
@@ -2003,9 +2319,19 @@ func (p *prog) monitorNetworkChanges() error {
 	if err != nil {
 		return fmt.Errorf("creating network monitor: %w", err)
 	}
-	mon.RegisterChangeCallback(p.networkChangeCallback(func(delta *netmon.ChangeDelta) {
-		p.handleNetworkChange(delta, mon.IsMajorChangeFrom(delta.Old, delta.New))
+	mon.RegisterChangeCallback(p.networkChangeCallback(func(delta *networkChangeDelta) {
+		major := mon.IsMajorChangeFrom(delta.Old, delta.New)
+		p.handleNetworkChange(delta, major)
+		// After the network handling, so a new link's suffixes are in place.
+		if major || delta.TimeJumped {
+			p.networkBoundNetworkChanged()
+		} else {
+			p.reevaluateNetworkBound()
+		}
 	}))
+	if routes, ok := mon.(routeChangeNotifier); ok {
+		routes.RegisterRouteChangeCallback(p.scheduleTunnelResolverRecheck)
+	}
 	if !p.setNetMonitor(mon) {
 		_ = mon.Close()
 		mainLog.Load().Debug().Msg("network monitor discarded, ctrld is stopping")
@@ -2017,7 +2343,7 @@ func (p *prog) monitorNetworkChanges() error {
 }
 
 // handleNetworkChange is the network monitor callback, kept separate for synthetic deltas.
-func (p *prog) handleNetworkChange(delta *netmon.ChangeDelta, isMajorChange bool) {
+func (p *prog) handleNetworkChange(delta *networkChangeDelta, isMajorChange bool) {
 	// netmon v1.74.0 dispatches callbacks concurrently and caches only major
 	// snapshots. Minor events refer to that cache through Old. The synthetic
 	// delta.Major flag after a time jump does not change the cache.
@@ -2123,6 +2449,7 @@ func (p *prog) handleNetworkChange(delta *netmon.ChangeDelta, isMajorChange bool
 	logInterfaceChanges(transitionID, changes)
 
 	p.handleDNS64NetworkChange(delta, isMajorChange)
+	p.markOSResolverStaleOnLoss(delta)
 	validIfaces := networkChangeValidInterfacesFn()
 
 	activeInterfaceExists := false
@@ -2343,7 +2670,7 @@ func (p *prog) reconcileNetworkChange(transitionID uint64) {
 // handleDNSInterceptIgnoredNetworkChange runs the DNS-intercept work for a
 // network delta that did not affect a usable interface. Keeping this path in a
 // method lets tests exercise the callback wiring with synthetic deltas.
-func (p *prog) handleDNSInterceptIgnoredNetworkChange(delta *netmon.ChangeDelta, now time.Time) {
+func (p *prog) handleDNSInterceptIgnoredNetworkChange(delta *networkChangeDelta, now time.Time) {
 	reconcileNow := false
 	// Stabilization owns PF repair. Do not consume the next leading-edge slot
 	// until an ignored delta can actually perform the corresponding PF check.
@@ -2652,7 +2979,7 @@ func (p *prog) handleRecoveryForTransition(reason RecoveryReason, transitionID u
 	if reason == RecoveryReasonOSFailure {
 		if _, osOnly := upstreams[upstreamOS]; !osOnly {
 			for _, name := range upstreamNames {
-				if !p.um.isDown(name) {
+				if !p.upstreamMonitorNow().isDown(name) {
 					p.networkSourceMu.Unlock()
 					p.refreshOSResolverAfterRecoverySkip(name)
 					return
@@ -2695,7 +3022,7 @@ func (p *prog) handleRecoveryForTransition(reason RecoveryReason, transitionID u
 	// closes old connections and creates fresh transports so probes succeed on
 	// first attempt.
 	if reason == RecoveryReasonNetworkChange {
-		for _, uc := range p.cfg.Upstream {
+		for _, uc := range p.upstreamConfigs() {
 			if uc != nil {
 				uc.ForceReBootstrap()
 			}
@@ -2705,6 +3032,8 @@ func (p *prog) handleRecoveryForTransition(reason RecoveryReason, transitionID u
 
 	// Stops the OS resolver refresh of a network-change recovery; a no-op otherwise.
 	stopRefresh := func() {}
+	// Set when the upstream answered before any DNS settings change (#768).
+	var probedUpstream string
 
 	// In DNS intercept mode, don't tear down WFP/pf filters.
 	// Instead, enable recovery bypass so proxy() forwards queries to
@@ -2752,28 +3081,23 @@ func (p *prog) handleRecoveryForTransition(reason RecoveryReason, transitionID u
 				mainLog.Load().Warn().Err(err).Msg("DNS intercept recovery: failed to exempt DHCP nameservers — recovery queries may fail")
 			}
 		}
-	} else {
-		// Traditional flow: remove DNS settings to expose DHCP nameservers
-		if p.ownsDeviceDNS() {
-			recoveryResetDNSFn(p, false, false)
-		}
-
-		// Read the exposed nameservers right away, for an OS failure and for a
-		// network change. After a network change the OS resolver still holds
-		// the previous network's servers, and the wait below can need the new
-		// ones: on an IPv6-only network, an IPv4-only upstream comes back only
-		// once macOS starts its CLAT, and macOS discovers the NAT64 prefix by
-		// resolving ipv4only.arpa through ctrld's OS-resolver fallback.
-		if reason == RecoveryReasonOSFailure || reason == RecoveryReasonNetworkChange {
-			mainLog.Load().Debug().Msgf("%s; reinitializing OS resolver nameservers", recoveryReasonName(reason))
-			ns := initializeOsResolver(true, recoveryResolverReason)
-			p.noteOSResolverRead(ns)
-			if len(ns) == 0 {
-				mainLog.Load().Warn().Msg("No nameservers found for OS resolver; using existing values")
-			} else {
-				journal(mainLog.Load().Info()).Msgf("Reinitialized OS resolver with nameservers: %v", ns)
+	} else if reason == RecoveryReasonNetworkChange && p.ownsDeviceDNS() && !dnsIntercept && networkChangeProbeFirstFn() {
+		// Windows Standard mode: keep ctrld's DNS settings while an upstream
+		// answers, so no lookup leaks to the new network's resolver (#768).
+		recovered, err := p.probeBeforeDNSReset(recoveryCtx, upstreams, &diagnostic)
+		if err != nil {
+			if p.recoveryGen.Load() == gen {
+				outcome = recoveryOutcomeCanceled
 			}
+			return
 		}
+		probedUpstream = recovered
+		if probedUpstream == "" {
+			p.exposeResolversForRecovery(reason)
+			stopRefresh = p.refreshOSResolverWhileRecovering(recoveryCtx)
+		}
+	} else {
+		p.exposeResolversForRecovery(reason)
 		// A new network can publish its resolvers after the reset, as with
 		// RDNSS, so keep reading them until the upstream recovers.
 		if reason == RecoveryReasonNetworkChange {
@@ -2782,7 +3106,11 @@ func (p *prog) handleRecoveryForTransition(reason RecoveryReason, transitionID u
 	}
 
 	// Wait for the same upstream pool used to admit this recovery.
-	recovered, err := waitForUpstreamRecoveryFn(p, recoveryCtx, upstreams, &diagnostic)
+	recovered := probedUpstream
+	var err error
+	if recovered == "" {
+		recovered, err = waitForUpstreamRecoveryFn(p, recoveryCtx, upstreams, &diagnostic)
+	}
 	stopRefresh()
 	if err != nil {
 		if p.recoveryGen.Load() == gen {
@@ -2795,6 +3123,40 @@ func (p *prog) handleRecoveryForTransition(reason RecoveryReason, transitionID u
 		mainLog.Load().Debug().Msgf("Recovery generation %d was superseded after upstream success; skipping stale completion", gen)
 		return
 	}
+	p.completeUpstreamRecovery(reason, gen, recovered, interceptRecovery, &outcome)
+}
+
+// exposeResolversForRecovery is the traditional start of a Standard-mode
+// recovery: it sets the DNS settings to DHCP to expose the network's
+// nameservers, and reads them.
+func (p *prog) exposeResolversForRecovery(reason RecoveryReason) {
+	// Traditional flow: remove DNS settings to expose DHCP nameservers
+	if p.ownsDeviceDNS() {
+		recoveryResetDNSFn(p, false, false)
+	}
+
+	// Read the exposed nameservers right away, for an OS failure and for a
+	// network change. After a network change the OS resolver still holds
+	// the previous network's servers, and the wait for an upstream can need
+	// the new ones: on an IPv6-only network, an IPv4-only upstream comes back
+	// only once macOS starts its CLAT, and macOS discovers the NAT64 prefix
+	// by resolving ipv4only.arpa through ctrld's OS-resolver fallback.
+	if reason == RecoveryReasonOSFailure || reason == RecoveryReasonNetworkChange {
+		mainLog.Load().Debug().Msgf("%s; reinitializing OS resolver nameservers", recoveryReasonName(reason))
+		ns := initializeOsResolver(true, recoveryResolverReason)
+		p.noteOSResolverRead(ns)
+		if len(ns) == 0 {
+			mainLog.Load().Warn().Msg("No nameservers found for OS resolver; using existing values")
+		} else {
+			journal(mainLog.Load().Info()).Msgf("Reinitialized OS resolver with nameservers: %v", ns)
+		}
+	}
+}
+
+// completeUpstreamRecovery finishes a recovery once an upstream answered: it
+// clears the monitor state, re-applies the DNS settings and releases the
+// shared recovery state.
+func (p *prog) completeUpstreamRecovery(reason RecoveryReason, gen uint64, recovered string, interceptRecovery bool, outcome *string) {
 	// The reset ends the outage, so the down time is read before it. The name
 	// of the line is bounded, because an upstream key is operator text.
 	journalName := journalUpstreamName(recovered)
@@ -2803,12 +3165,12 @@ func (p *prog) handleRecoveryForTransition(reason RecoveryReason, transitionID u
 		recoveredLine = "Upstream %q recovered"
 	}
 	journal(mainLog.Load().Info()).Str("upstream", journalName).
-		Int64("down_for_ms", p.um.downFor(recovered).Milliseconds()).
+		Int64("down_for_ms", p.upstreamMonitorNow().downFor(recovered).Milliseconds()).
 		Msgf(recoveredLine, journalName)
 
 	// Reset the upstream failure count and down state while this generation
 	// still owns recovery completion.
-	p.um.reset(recovered)
+	p.upstreamMonitorNow().reset(recovered)
 
 	if interceptRecovery {
 		// Refresh VPN DNS routes in case VPN state changed during recovery.
@@ -2855,7 +3217,7 @@ func (p *prog) handleRecoveryForTransition(reason RecoveryReason, transitionID u
 		mainLog.Load().Debug().Msgf("Recovery generation %d was superseded during completion; preserving successor state", gen)
 		return
 	}
-	outcome = recoveryOutcomeCompleted
+	*outcome = recoveryOutcomeCompleted
 	if interceptRecovery {
 		journal(mainLog.Load().Info()).Msg("DNS intercept recovery complete: disabling DHCP bypass, resuming normal flow")
 	}
@@ -3045,10 +3407,11 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 // excluding generated Internal Domain resolvers. OS-only configurations retain
 // the OS recovery path. Other recovery reasons retain their configured pool.
 func (p *prog) buildRecoveryUpstreams(reason RecoveryReason) map[string]*ctrld.UpstreamConfig {
+	configs := p.upstreamConfigs()
 	upstreams := make(map[string]*ctrld.UpstreamConfig)
 	switch reason {
 	case RecoveryReasonOSFailure:
-		for k, uc := range p.cfg.Upstream {
+		for k, uc := range configs {
 			name := upstreamPrefix + k
 			if uc != nil && uc.Type != ctrld.ResolverTypeOS && !isGeneratedInternalDomainUpstream(uc) {
 				upstreams[name] = uc
@@ -3059,7 +3422,7 @@ func (p *prog) buildRecoveryUpstreams(reason RecoveryReason) map[string]*ctrld.U
 		}
 	case RecoveryReasonNetworkChange, RecoveryReasonRegularFailure:
 		// Use all configured upstreams except any OS type.
-		for k, uc := range p.cfg.Upstream {
+		for k, uc := range configs {
 			if uc != nil && uc.Type != ctrld.ResolverTypeOS {
 				upstreams[upstreamPrefix+k] = uc
 			}
@@ -3094,4 +3457,29 @@ func (p *prog) isAdOSResolverLookup(upstreams []string, msg *dns.Msg) bool {
 // Active Directory domain. A public answer for such a name is never correct.
 func (p *prog) isAdDomainLookup(msg *dns.Msg) bool {
 	return len(msg.Question) > 0 && p.isAdDomainQuery(msg)
+}
+
+type udpSizeResponseWriter struct {
+	dns.ResponseWriter
+	request *dns.Msg
+}
+
+func (w udpSizeResponseWriter) WriteMsg(answer *dns.Msg) error {
+	if _, ok := w.RemoteAddr().(*net.UDPAddr); !ok {
+		return w.ResponseWriter.WriteMsg(answer)
+	}
+
+	size := dns.MinMsgSize // 512 without EDNS
+	if opt := w.request.IsEdns0(); opt != nil {
+		size = int(opt.UDPSize())
+		if size < dns.MinMsgSize {
+			size = dns.MinMsgSize
+		}
+	}
+
+	// Never mutate the original upstream or cached message.
+	reply := answer.Copy()
+	reply.Truncate(size)
+
+	return w.ResponseWriter.WriteMsg(reply)
 }

@@ -45,6 +45,40 @@ func (p *prog) osResolverStale() bool {
 	return networkEventsNowFn().UnixNano() < p.osResolverStaleUntil.Load()
 }
 
+// A Windows Standard-mode network change does not reset the adapter DNS any
+// more (#768), so nothing makes Windows report the new network's nameservers
+// until a read finds them. Until then the OS resolver holds the previous
+// network's, and a LAN name such as wpad.lan, or an upstream failure that falls
+// back to the OS resolver, went to them in plaintext on the new network (#772:
+// wpad.lan to 192.168.77.1 on an IPv6-only network, for about 4 s after the
+// link went down). While they are stale, ctrld sends nothing to them: the
+// query fails as it would against an unreachable resolver, and the next read
+// that finds the new network's nameservers ends the hold.
+
+// staleOSResolverHoldFn reports whether ctrld holds OS resolver queries while
+// the nameservers are stale. Only Windows Standard mode does, where the
+// probe-first recovery keeps ctrld's DNS settings in place. A test replaces it.
+var staleOSResolverHoldFn = func() bool { return networkChangeProbeFirstFn() && !dnsIntercept }
+
+// holdStaleOSResolver reports whether an OS resolver query must not be sent,
+// because its nameservers predate the last network change.
+func (p *prog) holdStaleOSResolver() bool {
+	return staleOSResolverHoldFn() && p.osResolverStale()
+}
+
+// markOSResolverStaleOnLoss marks the OS resolver stale when the network lost
+// an address family that it had. A link that goes down is an ignored change,
+// which reads no nameservers, and the next accepted change can come many
+// seconds later.
+func (p *prog) markOSResolverStaleOnLoss(delta *networkChangeDelta) {
+	if delta == nil || delta.Old == nil || delta.New == nil || !staleOSResolverHoldFn() {
+		return
+	}
+	if (delta.Old.HaveV4 && !delta.New.HaveV4) || (delta.Old.HaveV6 && !delta.New.HaveV6) {
+		p.markOSResolverStale()
+	}
+}
+
 // isNAT64DiscoveryQuery reports whether msg is the RFC 7050 NAT64 prefix
 // discovery lookup, AAAA for ipv4only.arpa.
 func isNAT64DiscoveryQuery(msg *dns.Msg) bool {

@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -346,4 +347,38 @@ func TestVPNDNSRefreshSummaryLogsOnChangeOnly(t *testing.T) {
 		t.Fatalf("got %d refresh summaries after the result changed, want 2", len(summaries))
 	}
 	wantField(t, summaries[1], "repeats", float64(1))
+}
+
+// The server to adapter table that queries bind their source from is
+// process-wide. Close clears it, and a refresh of a closed manager, such as a
+// Tailscale retry that outlived it, does not publish again.
+func TestVPNDNSManagerCloseClearsPublishedSources(t *testing.T) {
+	m := newVPNDNSManager(nil)
+	var published [][]ctrld.VPNDNSConfig
+	m.publishSources = func(configs []ctrld.VPNDNSConfig) { published = append(published, configs) }
+	m.discoverVPNDNS = func(context.Context) []ctrld.VPNDNSConfig {
+		return []ctrld.VPNDNSConfig{{
+			InterfaceName: "Ethernet 3",
+			Servers:       []string{"172.16.0.200"},
+			Addresses:     []netip.Addr{netip.MustParseAddr("10.99.101.11")},
+		}}
+	}
+
+	m.Refresh(false)
+	m.RefreshRoutesOnly()
+	if len(published) != 2 || len(published[0]) != 1 || len(published[1]) != 1 {
+		t.Fatalf("published before Close: got %v, want the discovered config from both refresh paths", published)
+	}
+
+	m.Close()
+	if len(published) != 3 || published[2] != nil {
+		t.Fatalf("published after Close: got %v, want a nil table last", published)
+	}
+
+	m.Refresh(false)
+	m.RefreshRoutesOnly()
+	m.Close()
+	if len(published) != 3 {
+		t.Fatalf("a closed manager published again: got %d publishes, want 3", len(published))
+	}
 }

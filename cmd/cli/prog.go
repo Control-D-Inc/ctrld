@@ -100,24 +100,29 @@ const (
 )
 
 type prog struct {
-	mu                   sync.Mutex
-	waitCh               chan struct{}
-	stopCh               chan struct{}
-	pinCodeValidCh       chan struct{}
-	reloadCh             chan struct{} // For Windows.
-	reloadDoneCh         chan reloadDone
-	apiReloadCh          chan *ctrld.Config
-	apiForceReloadCh     chan struct{}
-	apiForceReloadGroup  singleflight.Group
-	logConn              net.Conn
-	logConnMu            sync.Mutex
-	cs                   *controlServer
-	csSetDnsDone         chan struct{}
-	csSetDnsOk           bool
-	dnsWg                sync.WaitGroup
+	mu                  sync.Mutex
+	waitCh              chan struct{}
+	stopCh              chan struct{}
+	pinCodeValidCh      chan struct{}
+	reloadCh            chan struct{} // For Windows.
+	reloadDoneCh        chan reloadDone
+	apiReloadCh         chan *ctrld.Config
+	apiForceReloadCh    chan struct{}
+	apiForceReloadGroup singleflight.Group
+	logConn             net.Conn
+	logConnMu           sync.Mutex
+	cs                  *controlServer
+	csSetDnsDone        chan struct{}
+	csSetDnsOk          bool
+	dnsWg               sync.WaitGroup
+	// upstreamWarmUp tracks the upstream warm-ups that setupUpstream starts.
+	upstreamWarmUp       sync.WaitGroup
 	dnsWatcherClosedOnce sync.Once
 	dnsWatcherStopCh     chan struct{}
 	rc                   *controld.ResolverConfig
+	// networkBound decides whether a Network Bound profile is enforced on
+	// the current network.
+	networkBound networkBoundState
 
 	cfg                       *ctrld.Config
 	localUpstreams            []string
@@ -417,6 +422,10 @@ type prog struct {
 	// is serialized with shutdown under netMonitorMu; no Add races with Wait.
 	netMonitorWG        sync.WaitGroup
 	netMonitorCloseOnce sync.Once
+	// tunnelResolverRecheckTimer is the pending route table recheck of the
+	// Tailscale tunnel resolvers. Protected by tunnelResolverRecheckMu.
+	tunnelResolverRecheckMu    sync.Mutex
+	tunnelResolverRecheckTimer *time.Timer
 	// Published by the joined initializer; read only after runDone.
 	waitNetworkJournal func()
 }
@@ -599,6 +608,7 @@ func (p *prog) runWait() {
 					p.mu.Lock()
 					p.rc = rc
 					p.mu.Unlock()
+					p.applyNetworkBound(rc)
 				}
 			}
 		}
@@ -663,6 +673,7 @@ func (p *prog) runWait() {
 		for _, lc := range newCfg.Listener {
 			lc.Init()
 		}
+		initNetworkIPNets(newCfg)
 		p.mu.Lock()
 		oldUpstreams := p.cfg.Upstream
 		*p.cfg = *newCfg
@@ -962,6 +973,9 @@ func (p *prog) apiConfigReload() {
 		rc := p.rc
 		p.rc = resolverConfig
 		p.mu.Unlock()
+		// Network Bound changes only where queries go, so it applies at once
+		// without a reload.
+		p.applyNetworkBound(resolverConfig)
 		noCustomConfig := resolverConfig.Ctrld.CustomConfig == ""
 		noExcludeListChanged := true
 		// Internal Domains are regenerated from the API response, so an add, a
@@ -1094,7 +1108,11 @@ func (p *prog) setupUpstream(cfg *ctrld.Config) {
 			bootstrapEvent().Str("bootstrap_ip", uc.BootstrapIP).Msgf("using bootstrap IP for upstream.%s", n)
 		}
 		uc.SetCertPool(rootCertPool)
-		go uc.Ping()
+		p.upstreamWarmUp.Add(1)
+		go func() {
+			defer p.upstreamWarmUp.Done()
+			uc.Ping()
+		}()
 
 		if canBeLocalUpstream(uc.Domain) {
 			localUpstreams = append(localUpstreams, upstreamPrefix+n)
@@ -1120,7 +1138,10 @@ func (p *prog) setupUpstream(cfg *ctrld.Config) {
 		managedUpstreams++
 	}
 	p.canSelfUninstall.Store(managedUpstreams == 1 && isControlDUpstream)
+	// The DNS handler reads localUpstreams while a reload runs.
+	p.mu.Lock()
 	p.localUpstreams = localUpstreams
+	p.mu.Unlock()
 	p.ptrNameservers = ptrNameservers
 }
 
@@ -1196,43 +1217,62 @@ func (p *prog) run(reload bool, reloadCh chan struct{}) {
 		p.startLogSendServer()
 	}
 	p.onStartedDone = make(chan struct{})
+	// The DNS handler of the running listeners reads these fields for each
+	// query while a reload runs, so the reload publishes them under the lock
+	// that the handler reads them under.
+	p.loopMu.Lock()
 	p.loop = make(map[string]bool)
-	p.lanLoopGuard = newLoopGuard()
-	p.ptrLoopGuard = newLoopGuard()
-	p.cacheFlushDomainsMap = nil
+	p.loopMu.Unlock()
+	// A loop guard only records the queries in flight, and a reload keeps
+	// them in flight. Keep the guards of the first run, so the handler never
+	// reads a guard that a reload replaces.
+	if p.lanLoopGuard == nil {
+		p.lanLoopGuard = newLoopGuard()
+	}
+	if p.ptrLoopGuard == nil {
+		p.ptrLoopGuard = newLoopGuard()
+	}
 	p.metricsQueryStats.Store(p.cfg.Service.MetricsQueryStats)
+	var cacher dnscache.Cacher
+	var flushDomains map[string]struct{}
 	if p.cfg.Service.CacheEnable {
-		cacher, err := dnscache.NewLRUCache(p.cfg.Service.CacheSize)
+		lru, err := dnscache.NewLRUCache(p.cfg.Service.CacheSize)
 		if err != nil {
 			mainLog.Load().Error().Err(err).Msg("failed to create cacher, caching is disabled")
 		} else {
-			p.cache = cacher
-			p.cacheFlushDomainsMap = make(map[string]struct{}, 256)
+			cacher = lru
+			// Fill the map before it is published: the handler reads it with
+			// no copy.
+			flushDomains = make(map[string]struct{}, len(p.cfg.Service.CacheFlushDomains))
 			for _, domain := range p.cfg.Service.CacheFlushDomains {
-				p.cacheFlushDomainsMap[canonicalName(domain)] = struct{}{}
+				flushDomains[canonicalName(domain)] = struct{}{}
 			}
 		}
 	}
+	// A reload that turns caching off, or a cache that could not be created,
+	// publishes no cache, so the cache of the previous run stops serving.
+	p.mu.Lock()
+	p.cache = cacher
+	p.cacheFlushDomainsMap = flushDomains
+	p.mu.Unlock()
 	if domain, err := getActiveDirectoryDomain(); err == nil && domain != "" {
 		mainLog.Load().Debug().Msgf("active directory domain: %s", domain)
-		p.adDomain = domain
-		if hasLocalDnsServerRunning() {
+		hasLocalDNS := hasLocalDnsServerRunning()
+		if hasLocalDNS {
 			mainLog.Load().Debug().Msg("local DNS server detected (Domain Controller)")
-			p.hasLocalDNS = true
 		}
+		// The DNS handler reads these while a reload runs.
+		p.mu.Lock()
+		p.adDomain = domain
+		p.hasLocalDNS = p.hasLocalDNS || hasLocalDNS
+		p.mu.Unlock()
 	}
 
 	var wg sync.WaitGroup
 
-	for _, nc := range p.cfg.Network {
-		for _, cidr := range nc.Cidrs {
-			_, ipNet, err := net.ParseCIDR(cidr)
-			if err != nil {
-				mainLog.Load().Error().Err(err).Str("network", nc.Name).Str("cidr", cidr).Msg("invalid cidr")
-				continue
-			}
-			nc.IPNets = append(nc.IPNets, ipNet)
-		}
+	// A reload parses the networks of the new config before it publishes it.
+	if !reload {
+		initNetworkIPNets(p.cfg)
 	}
 
 	p.replaceUpstreamMonitor()
@@ -1355,9 +1395,38 @@ func (p *prog) run(reload bool, reloadCh chan struct{}) {
 		p.initLogging(false)
 		p.closeLogConn()
 		p.startAPIConfigReload()
+		p.waitUpstreamWarmUp(upstreamWarmUpTimeout)
 		p.startOSState(func() { postRunFn(p) })
 	}
 	wg.Wait()
+}
+
+// upstreamWarmUpTimeout bounds how long the first start waits for the
+// upstream warm-ups before it takes over the DNS of the host.
+const upstreamWarmUpTimeout = 5 * time.Second
+
+// waitUpstreamWarmUp waits up to timeout for the upstream warm-ups, or until a
+// stop is requested. The first handshake to an encrypted upstream verifies its
+// certificate, and on Windows that can make the OS look up hosts such as
+// ctldl.windowsupdate.com. Once ctrld has taken over the DNS of the host those
+// lookups come back to ctrld, which cannot answer them until the same
+// handshake completes, so the first queries stall until they time out. Doing
+// the handshake while the original DNS is still in place avoids that.
+func (p *prog) waitUpstreamWarmUp(timeout time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		p.upstreamWarmUp.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		mainLog.Load().Debug().Msgf("upstream warm-up still running after %s; continuing", timeout)
+	case <-p.stopCh:
+	case <-p.runAbortCh:
+	}
 }
 
 // dnsConfigChangedMessage names the journal event of the resolver table of the
@@ -1367,6 +1436,21 @@ const dnsConfigChangedMessage = "DNS configuration changed"
 // runSCUtilDNSFn reads the resolver table of the host. A test replaces it,
 // because the configuration daemon of the host is not a fixture.
 var runSCUtilDNSFn = runSCUtilDNS
+
+// initNetworkIPNets parses the CIDRs of each network of cfg. The DNS handler
+// reads them with no lock, so a reload parses them before it publishes cfg.
+func initNetworkIPNets(cfg *ctrld.Config) {
+	for _, nc := range cfg.Network {
+		for _, cidr := range nc.Cidrs {
+			_, ipNet, err := net.ParseCIDR(cidr)
+			if err != nil {
+				mainLog.Load().Error().Err(err).Str("network", nc.Name).Str("cidr", cidr).Msg("invalid cidr")
+				continue
+			}
+			nc.IPNets = append(nc.IPNets, ipNet)
+		}
+	}
+}
 
 // replaceUpstreamMonitor puts a new upstream monitor in place of the one of
 // the run before. The new monitor starts with every upstream up, so the old one
@@ -1406,6 +1490,7 @@ func (p *prog) startNetworkMonitorAndJournal() func() {
 	if err := monitorNetworkChangesFn(p); err != nil {
 		mainLog.Load().Error().Err(err).Msg("Failed to start network monitoring")
 	}
+	go p.networkBoundLoop()
 	return p.startNetworkJournal()
 }
 
@@ -1464,6 +1549,10 @@ func (p *prog) logDNSConfigChanges(entries []dnsResolverEntry) {
 			}
 		default:
 		}
+	}
+	if len(entries) > 0 {
+		// A DHCP search domain can be published after the link event.
+		p.reevaluateNetworkBound()
 	}
 	for _, entry := range entries {
 		journal(mainLog.Load().Info()).
@@ -1737,6 +1826,7 @@ var (
 	monitorNetworkChangesFn                     = (*prog).monitorNetworkChanges
 	postRunFn                                   = (*prog).postRun
 	localResolverIPFn                           = router.LocalResolverIP
+	rfc1918AddressesFn                          = ctrld.Rfc1918Addresses
 	startDNSInterceptFn                         = (*prog).startDNSIntercept
 	ensureInterceptDNSTargetFn                  = (*prog).ensureInterceptDNSTarget
 	removeInterceptDNSTargetFn                  = (*prog).removeInterceptDNSTarget
@@ -1912,30 +2002,7 @@ func (p *prog) setDNS(systemNameservers []string) {
 	if lc == nil {
 		return
 	}
-	ns := lc.IP
-	switch {
-	case lc.IsDirectDnsListener():
-		// If ctrld is direct listener, use 127.0.0.1 as nameserver.
-		ns = "127.0.0.1"
-	case lc.Port != 53:
-		ns = "127.0.0.1"
-		if resolver := localResolverIPFn(); resolver != "" {
-			ns = resolver
-		}
-	default:
-		// If we ever reach here, it means ctrld is running on lc.IP port 53,
-		// so we could just use lc.IP as nameserver.
-	}
-
-	nameservers := []string{ns}
-	if needRFC1918Listeners(lc) {
-		nameservers = append(nameservers, ctrld.Rfc1918Addresses()...)
-	}
-	if needLocalIPv6Listener(p.cfg.Service.InterceptMode) {
-		nameservers = append(nameservers, "::1")
-	}
-
-	slices.Sort(nameservers)
+	nameservers := p.interfaceDNSNameservers(lc)
 
 	netIfaceName := ""
 	netIface := setDnsForRunningIfaceFn(p, nameservers)
@@ -1969,6 +2036,36 @@ func (p *prog) setDNS(systemNameservers []string) {
 			p.dnsWatchdog(netIface, nameservers)
 		}()
 	}
+}
+
+// interfaceDNSNameservers returns the addresses setDNS writes as the adapter
+// DNS for the listener lc, sorted.
+func (p *prog) interfaceDNSNameservers(lc *ctrld.ListenerConfig) []string {
+	ns := lc.IP
+	switch {
+	case lc.IsDirectDnsListener():
+		// If ctrld is direct listener, use 127.0.0.1 as nameserver.
+		ns = "127.0.0.1"
+	case lc.Port != 53:
+		ns = "127.0.0.1"
+		if resolver := localResolverIPFn(); resolver != "" {
+			ns = resolver
+		}
+	default:
+		// If we ever reach here, it means ctrld is running on lc.IP port 53,
+		// so we could just use lc.IP as nameserver.
+	}
+
+	nameservers := []string{ns}
+	if needRFC1918Listeners(lc) {
+		nameservers = append(nameservers, rfc1918AddressesFn()...)
+	}
+	if needLocalIPv6Listener(p.cfg.Service.InterceptMode) {
+		nameservers = append(nameservers, "::1")
+	}
+
+	slices.Sort(nameservers)
+	return nameservers
 }
 
 // configuredInterceptMode resolves the service's effective intercept mode without
@@ -2604,6 +2701,66 @@ func errUrlNetworkError(err error) bool {
 	return false
 }
 
+// errIPv6NetworkError reports whether err records a network error on a
+// connection to an IPv6 address. A joined fallback error is searched in full,
+// so an IPv6 failure counts even when an IPv4 attempt failed first.
+func errIPv6NetworkError(err error) bool {
+	return anyError(err, func(e error) bool {
+		opErr, ok := e.(*net.OpError)
+		return ok && isIPv6Addr(opErr.Addr) && errNetworkError(opErr)
+	})
+}
+
+// anyError reports whether f is true for err or any error that it wraps.
+func anyError(err error, f func(error) bool) bool {
+	if err == nil {
+		return false
+	}
+	if f(err) {
+		return true
+	}
+	switch e := err.(type) {
+	case interface{ Unwrap() []error }:
+		for _, inner := range e.Unwrap() {
+			if anyError(inner, f) {
+				return true
+			}
+		}
+	case interface{ Unwrap() error }:
+		return anyError(e.Unwrap(), f)
+	}
+	return false
+}
+
+// isIPv6Addr reports whether addr is an IPv6 address that is not an
+// IPv4-mapped one.
+func isIPv6Addr(addr net.Addr) bool {
+	var ip net.IP
+	switch a := addr.(type) {
+	case *net.TCPAddr:
+		if a != nil {
+			ip = a.IP
+		}
+	case *net.UDPAddr:
+		if a != nil {
+			ip = a.IP
+		}
+	case *net.IPAddr:
+		if a != nil {
+			ip = a.IP
+		}
+	case nil:
+		return false
+	default:
+		host, _, err := net.SplitHostPort(a.String())
+		if err != nil {
+			host = a.String()
+		}
+		ip = net.ParseIP(host)
+	}
+	return ip != nil && ip.To4() == nil
+}
+
 // attemptErrors returns the per-attempt errors recorded in err, in the order they were
 // tried. A composed fallback error wraps one per attempt; anything else is a single
 // attempt.
@@ -3020,7 +3177,11 @@ func selfUpgradeCheck(vt string, cv *semver.Version, logger *zerolog.Logger) boo
 // leakOnUpstreamFailure reports whether ctrld should initiate a recovery flow
 // when upstream failures occur.
 func (p *prog) leakOnUpstreamFailure() bool {
-	if ptr := p.cfg.Service.LeakOnUpstreamFailure; ptr != nil {
+	// The query path calls this while a reload can replace p.cfg.
+	p.mu.Lock()
+	ptr := p.cfg.Service.LeakOnUpstreamFailure
+	p.mu.Unlock()
+	if ptr != nil {
 		return *ptr
 	}
 	// Default is false on routers, since this leaking is only useful for devices that move between networks.

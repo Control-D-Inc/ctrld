@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"syscall"
 	"testing"
 	"time"
@@ -28,6 +29,27 @@ func TestIsUnreachable(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := IsUnreachable(tc.err); got != tc.want {
 				t.Errorf("IsUnreachable(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsAddrNotAvailable(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"eaddrnotavail", &net.OpError{Op: "dial", Net: "udp", Err: &os.SyscallError{Syscall: "bind", Err: syscall.EADDRNOTAVAIL}}, true},
+		{"windows wsaeaddrnotavail", &net.OpError{Op: "dial", Net: "udp", Err: &os.SyscallError{Syscall: "bind", Err: windowsEADDRNOTAVAIL}}, true},
+		{"bare errno", syscall.EADDRNOTAVAIL, true},
+		{"network unreachable", &net.OpError{Op: "dial", Net: "udp", Err: syscall.ENETUNREACH}, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsAddrNotAvailable(tc.err); got != tc.want {
+				t.Errorf("IsAddrNotAvailable(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
 	}

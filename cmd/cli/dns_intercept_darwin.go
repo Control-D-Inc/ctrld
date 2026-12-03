@@ -1197,11 +1197,8 @@ func (p *prog) verifyPFState() bool {
 // connections), so new queries use fresh connections without waiting for the
 // lazy re-bootstrap flag. This reduces the blackout from ~5s to ~100ms.
 func (p *prog) resetUpstreamTransports() {
-	if p.cfg == nil {
-		return
-	}
 	count := 0
-	for _, uc := range p.cfg.Upstream {
+	for _, uc := range p.upstreamConfigs() {
 		if uc == nil {
 			continue
 		}
@@ -2290,12 +2287,15 @@ func (p *prog) pfWatchdog() {
 			// if macOS emits no further event.
 			tunnelChanged := p.checkTunnelInterfaceChanges()
 			pendingExemptions := p.vpnDNS != nil && p.vpnDNS.interceptExemptionsPending()
+			// A subnet route can come or go with no event at all. Looks up
+			// nothing unless a Tailscale route has a subnet-routed resolver.
+			resolverMoved := !p.pfStabilizing.Load() && p.vpnDNS.tunnelResolverRoutesChanged()
 			// Stabilization owns pf while a VPN's ruleset is still settling, and a
 			// refresh rebuilds and reloads the anchor - exactly the mutual overwriting
 			// that stabilization exists to stop. Nothing is lost by deferring: the
 			// pending tunnel state and pending exemptions both survive, and the next
 			// tick retries once stabilization has finished.
-			if (tunnelChanged || pendingExemptions) && p.vpnDNS != nil &&
+			if (tunnelChanged || pendingExemptions || resolverMoved) && p.vpnDNS != nil &&
 				!p.pfExecBackoffActive() && !p.pfStabilizing.Load() {
 				p.vpnDNS.Refresh(true)
 			}

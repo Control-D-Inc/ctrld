@@ -194,6 +194,7 @@ const tomatoSvcScript = `#!/bin/sh
 NAME="{{.Name}}"
 CMD="{{.Path}}{{range .Arguments}} {{.}}{{end}}"
 LOG_FILE="/var/log/${NAME}.log"
+ERR_LOG_FILE="/var/log/${NAME}.err.log"
 PID_FILE="/tmp/$NAME.pid"
  
  
@@ -217,7 +218,14 @@ start() {
     exit 1
   fi
   elog "Starting $NAME Services: "
-  $CMD &
+  # Keep stderr: a Go runtime fatal error, such as being refused memory, is
+  # only ever written there. Its own file, so it never mixes with or rotates
+  # a ctrld --log file. Logs go to stdout, so this stays small; cap it anyway,
+  # because /var/log is in RAM.
+  if [ -f "$ERR_LOG_FILE" ] && [ "$(wc -c < "$ERR_LOG_FILE")" -gt 65536 ]; then
+    mv -f "$ERR_LOG_FILE" "$ERR_LOG_FILE.1"
+  fi
+  $CMD 2>> "$ERR_LOG_FILE" &
   echo $! > "$PID_FILE"
   chmod 600 "$PID_FILE"
   if is_running; then

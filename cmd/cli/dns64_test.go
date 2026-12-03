@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"testing"
@@ -263,7 +265,7 @@ func TestDNS64NetworkChangeInvalidatesPrefix(t *testing.T) {
 	p.dns64.checkedAt = time.Now()
 	p.dns64.discovering = true
 
-	delta := &netmon.ChangeDelta{
+	delta := &networkChangeDelta{
 		Old: &netmon.State{DefaultRouteInterface: "en0", HaveV6: true, InterfaceIPs: map[string][]netip.Prefix{"en0": {netip.MustParsePrefix("2001:db8:1::1/64")}}},
 		New: &netmon.State{DefaultRouteInterface: "en0", HaveV6: true, InterfaceIPs: map[string][]netip.Prefix{"en0": {netip.MustParsePrefix("2001:db8:2::1/64")}}},
 	}
@@ -421,4 +423,153 @@ func TestDNS64ResultLinesReachTheJournalAtInfo(t *testing.T) {
 	}
 	wantField(t, found[0], "level", "info")
 	wantField(t, found[0], "journal", true)
+}
+
+// TestDNS64NetworkClassWithoutIPv4DefaultRoute covers an IPv6-only network on
+// Windows: netmon reports no default-route interface because it reads the IPv4
+// default route only. The IPv6 default route then gives the interface, and the
+// network is IPv6-only without CLAT.
+func TestDNS64NetworkClassWithoutIPv4DefaultRoute(t *testing.T) {
+	stubDNS64NetworkReads(t, "", "Ethernet", map[string][]net.Addr{
+		"Ethernet":  {mkNetAddr("2001:db8:6::10/64"), mkNetAddr("fe80::10/64")},
+		"vEthernet": {mkNetAddr("172.20.0.1/20")},
+	}, nil)
+
+	hasV4, hasCLAT, err := currentDNS64NetworkClass()
+	if err != nil {
+		t.Fatalf("currentDNS64NetworkClass() error = %v", err)
+	}
+	if hasV4 || hasCLAT {
+		t.Fatalf("currentDNS64NetworkClass() = (hasV4=%v, hasCLAT=%v), want IPv6-only without CLAT", hasV4, hasCLAT)
+	}
+}
+
+func TestDNS64NetworkClassPrefersIPv4DefaultRoute(t *testing.T) {
+	stubDNS64NetworkReads(t, "Wi-Fi", "Ethernet", map[string][]net.Addr{
+		"Wi-Fi":    {mkNetAddr("192.168.1.20/24"), mkNetAddr("2001:db8:1::20/64")},
+		"Ethernet": {mkNetAddr("2001:db8:6::10/64")},
+	}, nil)
+
+	hasV4, hasCLAT, err := currentDNS64NetworkClass()
+	if err != nil {
+		t.Fatalf("currentDNS64NetworkClass() error = %v", err)
+	}
+	if !hasV4 || hasCLAT {
+		t.Fatalf("currentDNS64NetworkClass() = (hasV4=%v, hasCLAT=%v), want dual stack", hasV4, hasCLAT)
+	}
+}
+
+func TestDNS64NetworkClassWithoutAnyDefaultRoute(t *testing.T) {
+	stubDNS64NetworkReads(t, "", "", map[string][]net.Addr{
+		"Ethernet": {mkNetAddr("2001:db8:6::10/64")},
+	}, nil)
+	if _, _, err := currentDNS64NetworkClass(); err == nil {
+		t.Fatal("currentDNS64NetworkClass() error = nil, want an error without a default route")
+	}
+
+	stubDNS64NetworkReads(t, "", "", nil, errors.New("route table read failed"))
+	if _, _, err := currentDNS64NetworkClass(); err == nil {
+		t.Fatal("currentDNS64NetworkClass() error = nil, want the IPv6 route read error")
+	}
+}
+
+// TestDNS64ActiveReachesDiscoveryWithoutIPv4DefaultRoute drives dns64Active
+// through the real network class on an IPv6-only network with no IPv4 default
+// route, and checks that it takes the discovery branch.
+func TestDNS64ActiveReachesDiscoveryWithoutIPv4DefaultRoute(t *testing.T) {
+	stubDNS64NetworkReads(t, "", "Ethernet", map[string][]net.Addr{
+		"Ethernet": {mkNetAddr("2001:db8:6::10/64")},
+	}, nil)
+	old := dns64NetworkClassFn
+	dns64NetworkClassFn = currentDNS64NetworkClass
+	t.Cleanup(func() { dns64NetworkClassFn = old })
+
+	p := &prog{}
+	// Mark a discovery as running so that the test starts no real query, and
+	// read the decision from the state that dns64Active leaves.
+	p.dns64.discovering = true
+	p.dns64Active()
+	if p.dns64.checkedAt.IsZero() {
+		t.Fatal("dns64Active did not evaluate the network")
+	}
+	if p.dns64.classErrLogged {
+		t.Fatal("dns64Active failed to read the network class of an IPv6-only network")
+	}
+	if !p.dns64.discovering || p.dns64.generation != 0 {
+		t.Fatalf("dns64Active reset discovery: discovering=%v generation=%d", p.dns64.discovering, p.dns64.generation)
+	}
+
+	p.storeDiscoveredNAT64Prefix(0, netip.MustParsePrefix("64:ff9b::/96"))
+	p.dns64.checkedAt = time.Time{}
+	if !p.dns64Active() {
+		t.Fatal("dns64Active() = false with a known prefix on an IPv6-only network without CLAT")
+	}
+}
+
+// TestDNS64NetworkClassErrorLoggedOncePerNetwork covers the log of a failed
+// network class read: one line per network, not one per recheck.
+func TestDNS64NetworkClassErrorLoggedOncePerNetwork(t *testing.T) {
+	logs := captureDebugMainLog(t)
+	old := dns64NetworkClassFn
+	dns64NetworkClassFn = func() (bool, bool, error) { return false, false, errors.New("no IPv4 or IPv6 default route interface") }
+	t.Cleanup(func() { dns64NetworkClassFn = old })
+
+	const msg = "dns64: could not read the network class; AAAA synthesis stays off on this network"
+	p := &prog{}
+	for range 3 {
+		p.dns64.checkedAt = time.Time{}
+		if p.dns64Active() {
+			t.Fatal("dns64Active() = true after a failed network class read")
+		}
+	}
+	events := jsonLogEvents(t, logs, msg)
+	if len(events) != 1 {
+		t.Fatalf("got %d network class error lines for one network, want 1", len(events))
+	}
+	wantField(t, events[0], "level", "warn")
+	wantField(t, events[0], "journal", true)
+
+	p.resetDNS64State()
+	p.dns64Active()
+	if got := len(jsonLogEvents(t, logs, msg)); got != 2 {
+		t.Fatalf("got %d network class error lines after a network change, want 2", got)
+	}
+}
+
+// TestDNS64RouteStateChangedWithoutDefaultRouteInterface covers a move between
+// two IPv6-only networks on Windows, where both states have no default-route
+// interface.
+func TestDNS64RouteStateChangedWithoutDefaultRouteInterface(t *testing.T) {
+	oldNet := &netmon.State{HaveV6: true, InterfaceIPs: map[string][]netip.Prefix{"Ethernet": {netip.MustParsePrefix("2001:db8:1::10/64")}}}
+	newNet := &netmon.State{HaveV6: true, InterfaceIPs: map[string][]netip.Prefix{"Ethernet": {netip.MustParsePrefix("2001:db8:2::10/64")}}}
+	if !dns64RouteStateChanged(&networkChangeDelta{Old: oldNet, New: newNet}) {
+		t.Fatal("a move between two IPv6-only networks without a default-route interface did not count as a change")
+	}
+	if dns64RouteStateChanged(&networkChangeDelta{Old: newNet, New: newNet}) {
+		t.Fatal("the same IPv6-only network counted as a change")
+	}
+}
+
+func stubDNS64NetworkReads(t *testing.T, ipv4Route, ipv6Route string, addrs map[string][]net.Addr, ipv6RouteErr error) {
+	t.Helper()
+	oldV4, oldV6, oldAddrs, oldAll := dns64DefaultRouteInterfaceFn, dns64IPv6DefaultRouteInterfaceFn, dns64InterfaceAddrsFn, dns64AllInterfaceAddrsFn
+	t.Cleanup(func() {
+		dns64DefaultRouteInterfaceFn, dns64IPv6DefaultRouteInterfaceFn, dns64InterfaceAddrsFn, dns64AllInterfaceAddrsFn = oldV4, oldV6, oldAddrs, oldAll
+	})
+	dns64DefaultRouteInterfaceFn = func() (string, error) { return ipv4Route, nil }
+	dns64IPv6DefaultRouteInterfaceFn = func() (string, error) { return ipv6Route, ipv6RouteErr }
+	dns64InterfaceAddrsFn = func(name string) ([]net.Addr, error) {
+		a, ok := addrs[name]
+		if !ok {
+			return nil, fmt.Errorf("no interface %q", name)
+		}
+		return a, nil
+	}
+	dns64AllInterfaceAddrsFn = func() ([]net.Addr, error) {
+		var all []net.Addr
+		for _, a := range addrs {
+			all = append(all, a...)
+		}
+		return all, nil
+	}
 }

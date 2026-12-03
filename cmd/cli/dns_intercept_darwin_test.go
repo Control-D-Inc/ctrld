@@ -375,7 +375,7 @@ func TestIgnoredNetworkChangeCallbackBoundsWorkWithoutBurningStabilizedSlot(t *t
 		}
 	})
 
-	delta := &netmon.ChangeDelta{
+	delta := &networkChangeDelta{
 		Old: &netmon.State{Interface: map[string]netmon.Interface{}},
 		New: &netmon.State{Interface: map[string]netmon.Interface{}},
 	}
@@ -775,8 +775,8 @@ func TestVPNDNSRefreshDeferredWhileStabilizing(t *testing.T) {
 		})
 		return p
 	}
-	delta := func() *netmon.ChangeDelta {
-		return &netmon.ChangeDelta{
+	delta := func() *networkChangeDelta {
+		return &networkChangeDelta{
 			Old: &netmon.State{Interface: map[string]netmon.Interface{}},
 			New: &netmon.State{Interface: map[string]netmon.Interface{}},
 		}
@@ -1792,8 +1792,8 @@ func TestIgnoredNetworkChangeJournalsTheInterfaceChange(t *testing.T) {
 	}
 	now := time.Unix(1_000_000, 0)
 
-	p.handleDNSInterceptIgnoredNetworkChange(&netmon.ChangeDelta{Old: stateWith("en0"), New: stateWith("en0", "bridge101")}, now)
-	p.handleDNSInterceptIgnoredNetworkChange(&netmon.ChangeDelta{Old: stateWith("en0", "bridge101"), New: stateWith("en0")}, now.Add(time.Second))
+	p.handleDNSInterceptIgnoredNetworkChange(&networkChangeDelta{Old: stateWith("en0"), New: stateWith("en0", "bridge101")}, now)
+	p.handleDNSInterceptIgnoredNetworkChange(&networkChangeDelta{Old: stateWith("en0", "bridge101"), New: stateWith("en0")}, now.Add(time.Second))
 
 	events := jsonLogEvents(t, logs, "DNS intercept: interface appeared/disappeared — starting interception probe monitor")
 	if len(events) != 2 {

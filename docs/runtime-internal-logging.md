@@ -26,6 +26,8 @@ ctrld writes three streams. The debug file and the journal file live in the ctrl
 
 The `-v` flag changes the level of every stream, the files included. Without the flag, ctrld sets the level to debug and holds the console at notice. With `-v` the level is info, so no debug line reaches the debug file. With `-vv` the level is debug again, and the console shows every line.
 
+The `--log-level` flag of `ctrld run` and `ctrld start` sets the level of the debug and journal files in place of debug, when there is no `-v`. A `log_level` key in the config wins over the flag, as it does for the `log_path` file. `QUERY` and `REPLY` lines are at info, so `--log-level notice` keeps DNS query names out of the files.
+
 A backup file carries a number suffix. On a desktop the debug backup files are `ctrld.log.1` to `ctrld.log.4`, and `ctrld.log.1` holds the newest rotated content. The journal backup files are `ctrld-journal.log.1` and `ctrld-journal.log.2`.
 
 Rotation is by size. A write that crosses the size limit rotates the file first. ctrld deletes the file beyond the backup count.
@@ -74,7 +76,7 @@ An upstream logs one `Upstream state changed` event per transition. The down eve
 
 ## Configuration keys
 
-The `log_level` key does not change the internal streams. The debug file keeps every level, and the journal keeps the warnings, the errors, and the journal events. The `log_level` key changes the console output and the `log_path` file. The `-v` flag changes every stream, as the section "Streams and files" explains.
+Without `--log-level`, the `log_level` key does not change the internal streams. The debug file keeps every level, and the journal keeps the warnings, the errors, and the journal events. The `log_level` key changes the console output and the `log_path` file. The `-v` flag changes every stream, as the section "Streams and files" explains.
 
 Two keys in the `[service]` section size the debug stream:
 

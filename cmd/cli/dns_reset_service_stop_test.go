@@ -149,9 +149,12 @@ func TestServiceStopCleanupWiring(t *testing.T) {
 		return c
 	}
 	want := map[string]calls{
-		"initRestartCmd":  {afterStop: 1, fromService: 1},
-		"newBinarySwitch": {fromService: 1},
-		"install":         {afterStop: 2},
+		"initRestartCmd":             {fromService: 1},
+		"newBinarySwitch":            {fromService: 1},
+		"install":                    {afterStop: 1},
+		"cleanupAfterServiceStop":    {afterStop: 1},
+		"restartService":             {},
+		"restartServiceAfterUpgrade": {},
 	}
 	seen := map[string]bool{}
 	for _, d := range f.Decls {

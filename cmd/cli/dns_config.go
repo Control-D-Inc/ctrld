@@ -45,7 +45,11 @@ type dnsResolverEntry struct {
 	Interface     string
 	Flags         string
 	SearchDomains []string
-	Reachable     string
+	// Domain is the match domain of a per-domain resolver ("domain : x"),
+	// which split-DNS VPNs such as Tailscale publish instead of a search
+	// domain.
+	Domain    string
+	Reachable string
 	// Scoped marks a resolver of the table for scoped queries, which serves one
 	// interface. A second service keeps its own resolver there while the
 	// unscoped table stays the same.
@@ -120,6 +124,8 @@ func applySCUtilField(entry *dnsResolverEntry, line string) {
 		entry.Nameservers = append(entry.Nameservers, value)
 	case strings.HasPrefix(name, "search domain["):
 		entry.SearchDomains = append(entry.SearchDomains, value)
+	case name == "domain":
+		entry.Domain = value
 	case name == "if_index":
 		entry.IfIndex, entry.Interface = parseSCUtilIfIndex(value)
 	case name == "flags":
@@ -182,6 +188,7 @@ func equalResolverEntry(a, b dnsResolverEntry) bool {
 		a.Interface == b.Interface &&
 		a.Flags == b.Flags &&
 		a.Reachable == b.Reachable &&
+		a.Domain == b.Domain &&
 		slices.Equal(a.Nameservers, b.Nameservers) &&
 		slices.Equal(a.SearchDomains, b.SearchDomains)
 }

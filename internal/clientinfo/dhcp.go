@@ -4,11 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/csv"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -30,6 +33,9 @@ type dhcp struct {
 
 	watcher *fsnotify.Watcher
 	selfIP  string
+
+	leaseMu    sync.Mutex
+	leaseFiles map[string]os.FileInfo // lease file => file state at the last read
 }
 
 func (d *dhcp) init() error {
@@ -39,7 +45,7 @@ func (d *dhcp) init() error {
 	}
 	d.addSelf()
 	d.watcher = watcher
-	for file, format := range clientInfoFiles {
+	for file, format := range snapshotLeaseFiles() {
 		// Ignore errors for default lease files.
 		_ = d.addLeaseFile(file, format)
 	}
@@ -61,19 +67,15 @@ func (d *dhcp) watchChanges() {
 			if !ok {
 				return
 			}
-			if event.Has(fsnotify.Create) {
-				if format, ok := clientInfoFiles[event.Name]; ok {
-					if err := d.addLeaseFile(event.Name, format); err != nil {
-						ctrld.ProxyLogger.Load().Err(err).Str("file", event.Name).Msg("could not add lease file")
-					}
-				}
+			format, ok := leaseFileFormat(event.Name)
+			if !ok {
 				continue
 			}
-			if event.Has(fsnotify.Write) || event.Has(fsnotify.Rename) || event.Has(fsnotify.Chmod) || event.Has(fsnotify.Remove) {
-				format := clientInfoFiles[event.Name]
-				if err := d.readLeaseFile(event.Name, format); err != nil && !os.IsNotExist(err) {
-					ctrld.ProxyLogger.Load().Err(err).Str("file", event.Name).Msg("leases file changed but failed to update client info")
-				}
+			// DHCP servers often replace the lease file by rename, and the
+			// watcher drops a file watch on rename or remove. Read it and
+			// watch the new inode (and its parent directory) again.
+			if err := d.addLeaseFile(event.Name, format); err != nil {
+				ctrld.ProxyLogger.Load().Err(err).Str("file", event.Name).Msg("leases file changed but failed to update client info")
 			}
 		case err, ok := <-d.watcher.Errors:
 			if !ok {
@@ -170,16 +172,96 @@ func (d *dhcp) lookupIPByHostname(name string, v6 bool) string {
 	return ""
 }
 
-// AddLeaseFile adds given lease file for reading/watching clients info.
+// addLeaseFile watches the given lease file and reads it into the dhcp table.
 func (d *dhcp) addLeaseFile(name string, format ctrld.LeaseFileFormat) error {
 	if d.watcher == nil {
 		return nil
 	}
+	d.leaseMu.Lock()
+	defer d.leaseMu.Unlock()
+	return d.addLeaseFileLocked(name, format)
+}
+
+// addLeaseFileLocked does the work of addLeaseFile. d.leaseMu must be held.
+//
+// The parent directory is watched so a write-to-temp + rename still produces
+// events after the old inode is gone. The file itself is watched for in-place
+// writes. The watch is added before the read, so a change after the read
+// still sends an event.
+//
+// A lease file that does not exist adds no watch: most default lease paths
+// are missing on a given host, and a directory watch on kqueue opens one fd
+// per entry in that directory. refresh() picks the file up if it appears.
+func (d *dhcp) addLeaseFileLocked(name string, format ctrld.LeaseFileFormat) error {
+	name = filepath.Clean(name)
+	setLeaseFile(name, format)
+	if _, err := os.Stat(name); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("could not stat lease file: %w", err)
+	}
+	if dir := filepath.Dir(name); dir != "" && dir != "." {
+		if err := d.watcher.Add(dir); err != nil {
+			ctrld.ProxyLogger.Load().Debug().Err(err).Str("dir", dir).Msg("could not watch lease dir")
+		}
+	}
+	if err := d.watcher.Add(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("could not watch lease file: %w", err)
+	}
+	fi, err := os.Stat(name)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("could not stat lease file: %w", err)
+	}
 	if err := d.readLeaseFile(name, format); err != nil {
+		// The file can be removed between the stat and the read, e.g. by a
+		// DHCP server that deletes and recreates it. The Create event or the
+		// next refresh() reads it once it is back.
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 		return fmt.Errorf("could not read lease file: %w", err)
 	}
-	clientInfoFiles[name] = format
-	return d.watcher.Add(name)
+	if d.leaseFiles == nil {
+		d.leaseFiles = make(map[string]os.FileInfo)
+	}
+	d.leaseFiles[name] = fi
+	return nil
+}
+
+// refresh reads again each lease file that is not watched or that changed
+// since the last read. It is a fallback for lost watcher events.
+func (d *dhcp) refresh() error {
+	if d.watcher == nil {
+		return nil
+	}
+	d.leaseMu.Lock()
+	defer d.leaseMu.Unlock()
+	watched := make(map[string]struct{})
+	for _, name := range d.watcher.WatchList() {
+		watched[name] = struct{}{}
+	}
+	for name, format := range snapshotLeaseFiles() {
+		fi, err := os.Stat(name)
+		if err != nil {
+			continue
+		}
+		_, isWatched := watched[name]
+		if prev, ok := d.leaseFiles[name]; ok && isWatched && sameFileState(prev, fi) {
+			continue
+		}
+		if err := d.addLeaseFileLocked(name, format); err != nil {
+			ctrld.ProxyLogger.Load().Err(err).Str("file", name).Msg("could not refresh lease file")
+		}
+	}
+	return nil
+}
+
+func sameFileState(a, b os.FileInfo) bool {
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
 // readLeaseFile reads the lease file with given format, saving client information to dhcp table.

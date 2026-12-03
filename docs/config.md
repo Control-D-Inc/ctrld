@@ -153,6 +153,10 @@ for bounds, refusal messages, and the native QA release gate.
 ### log_level
 Logging level you wish to enable.
 
+When `log_level` is not set, the `--log-level` flag of `ctrld run` and `ctrld start` sets it. A `log_level` in the config, including the custom config of a Control D Endpoint, wins over the flag. `-v` and `-vv` win over both. With `--log` and neither `log_level` nor `--log-level`, the level is `debug`.
+
+`QUERY` and `REPLY` lines are logged at `info`, so `notice` or a higher level keeps DNS query names out of the log file.
+
  - Type: string
  - Required: no
  - Valid values: `debug`, `info`, `warn`, `notice`, `error`, `fatal`, `panic`
@@ -188,6 +192,13 @@ Number of rotated debug log files that ctrld keeps. If the value is 0, ctrld kee
 
 ### cache_enable
 When `cache_enable = true`, all resolved DNS query responses will be cached for duration of the upstream record TTLs.
+A response is cached for the smallest TTL among its records (for example, the address record TTL rather than a longer CNAME TTL).
+For a negative response, the SOA `MINIMUM` field also limits this lifetime (RFC 2308). Records served from the cache never have a TTL
+longer than the upstream gave them.
+
+In DNS intercept mode, an answer from a VPN DNS server takes the same lifetime, except that a negative response is cached
+for at most 60 seconds when `cache_negative_ttl` and `cache_ttl_override` are not set. The cache is not cleared when a VPN connects
+or disconnects, so a short limit keeps an `NXDOMAIN` seen while the VPN comes up from lasting for the SOA TTL (often an hour).
 
 - Type: boolean
 - Required: no
@@ -209,6 +220,79 @@ When `cache_ttl_override` is set to a positive value (in seconds), TTLs are over
 - Type: int
 - Required: no
 - Default: 0
+
+### cache_negative_ttl
+When `cache_negative_ttl` is set to a positive value (in seconds), negative answers are cached for this long, in place
+of `cache_ttl_override` and of the TTL in the answer. A negative answer is an `NXDOMAIN`, or a `NOERROR` with no record
+of the asked type (`NODATA`), including one with only a CNAME chain. `SERVFAIL` answers also take this value, unless `cache_servfail_ttl` is set.
+
+Use it with `cache_ttl_override` to keep positive answers for a long time while a name that did not resolve is asked
+again soon. For example, a record created a moment after the first lookup, or an `NXDOMAIN` from a local resolver
+during a domain controller failover.
+
+When it is not set, a negative answer is cached the same as any other answer: for `cache_ttl_override` if that is set,
+else for the TTL in the answer.
+
+- Type: int
+- Required: no
+- Default: 0
+
+### cache_servfail_ttl
+When `cache_servfail_ttl` is set to a positive value (in seconds), `SERVFAIL` answers are cached for this long, in place
+of `cache_negative_ttl` and `cache_ttl_override`. RFC 2308 section 7.1 does not allow a `SERVFAIL` to be cached for
+more than 5 minutes. ctrld does not cap the value.
+
+When neither `cache_servfail_ttl` nor `cache_negative_ttl` is set, a `SERVFAIL` is cached for `cache_ttl_override`
+if that is set. Without it, a `SERVFAIL` carries no TTL and is not served from the cache.
+
+- Type: int
+- Required: no
+- Default: 0
+
+`cache_serve_stale` is not changed by these values: when every upstream fails, an expired negative answer is served
+the same as an expired positive answer.
+
+These options replace `cache_ttl_override` for matching answers. They do not clamp the remaining TTL.
+
+### cache_ttl_min
+When `cache_ttl_min` is set to a positive value (in seconds), a positive answer whose TTL is lower is cached for
+`cache_ttl_min` seconds, and its records are served with that TTL. A longer TTL is not changed.
+
+The minimum applies only to a NOERROR answer with a record of the type that was asked for. NXDOMAIN, NODATA and SERVFAIL
+answers keep their own TTL, so a short negative answer is not kept for longer. NODATA includes a NOERROR answer with an
+empty answer section, and a CNAME chain to a name that has no record of the asked type.
+
+The minimum also applies to a blocked or redirected name when the resolver answers it with an address record (for
+example `0.0.0.0` or a block page IP) rather than `NXDOMAIN`. With `cache_ttl_min = 3600`, a name unblocked in the
+dashboard can stay blocked on the endpoint for up to an hour. `cache_ttl_override` behaves the same way.
+
+- Type: int
+- Required: no
+- Default: 0
+
+### cache_ttl_max
+When `cache_ttl_max` is set to a positive value (in seconds), an answer whose TTL is higher is cached for
+`cache_ttl_max` seconds, and its records are served with that TTL. A shorter TTL is not changed. The maximum applies
+to positive and negative answers.
+
+When both bounds are set and `cache_ttl_min` is higher than `cache_ttl_max`, `cache_ttl_max` wins.
+
+```toml
+[service]
+    cache_enable = true
+    # Keep answers for at least 5 minutes, and at most 1 day.
+    cache_ttl_min = 300
+    cache_ttl_max = 86400
+```
+
+- Type: int
+- Required: no
+- Default: 0
+
+`cache_ttl_min` and `cache_ttl_max` apply only to an answer whose lifetime comes from its own TTL. When
+`cache_ttl_override`, `cache_negative_ttl` or `cache_servfail_ttl` sets the lifetime of an answer, both bounds are
+ignored for it. In DNS intercept mode they also apply to answers from a VPN DNS server, after the 60 second limit on
+negative answers described under `cache_enable`.
 
 ### cache_serve_stale
 When `cache_serve_stale = true`, in cases of upstream failures (upstreams not reachable), `ctrld` will keep serving
@@ -459,6 +543,8 @@ Human-readable name of the upstream.
 
 ### timeout
 Timeout in milliseconds before request failsover to the next upstream (if defined). 
+
+When a query to a DoH, DoH3, DoQ or DoT upstream reaches this timeout, ctrld opens new connections to the upstream for the next queries. The other queries already sent on the old connections are not cancelled: each still gets its answer, or fails at its own timeout. The old connections are closed after one more `timeout` (5 seconds when `timeout` is `0`). A network change or sleep still closes the old connections at once.
 
 Value `0` means no timeout.
 

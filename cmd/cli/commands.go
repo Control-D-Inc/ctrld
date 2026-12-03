@@ -323,6 +323,7 @@ func initRunCmd() *cobra.Command {
 	runCmd.Flags().StringVarP(&secondaryUpstream, "secondary_upstream", "", "", "Secondary upstream endpoint")
 	runCmd.Flags().StringSliceVarP(&domains, "domains", "", nil, "List of domain to apply in a split DNS policy")
 	runCmd.Flags().StringVarP(&logPath, "log", "", "", "Path to log file")
+	runCmd.Flags().StringVarP(&logLevelFlag, logLevelFlagName, "", "", logLevelFlagUsage)
 	runCmd.Flags().IntVarP(&cacheSize, "cache_size", "", 0, "Enable cache with size items")
 	runCmd.Flags().StringVarP(&cdUID, cdUidFlagName, "", "", "Control D resolver uid")
 	runCmd.Flags().StringVarP(&cdOrg, cdOrgFlagName, "", "", "Control D provision token")
@@ -438,6 +439,9 @@ NOTE: running "ctrld start" without any arguments will start already installed c
 			if !validateInterceptModeFlag(interceptMode) {
 				return
 			}
+			if !validateLogLevelFlag(nil) {
+				return
+			}
 
 			p := &prog{
 				router: router.New(&cfg, cdUID != ""),
@@ -510,7 +514,7 @@ NOTE: running "ctrld start" without any arguments will start already installed c
 			// If pin code was set, do not allow running start command.
 			if isCtrldRunning {
 				if err := checkDeactivationPin(s, nil); isCheckDeactivationPinErr(err) {
-					os.Exit(deactivationPinInvalidExitCode)
+					os.Exit(deactivationPinExitCode(err))
 				}
 				currentIface = runningIface(s)
 				mainLog.Load().Debug().Msgf("current interface on start: %v", currentIface)
@@ -877,6 +881,7 @@ NOTE: running "ctrld start" without any arguments will start already installed c
 	startCmd.Flags().StringVarP(&secondaryUpstream, "secondary_upstream", "", "", "Secondary upstream endpoint")
 	startCmd.Flags().StringSliceVarP(&domains, "domains", "", nil, "List of domain to apply in a split DNS policy")
 	startCmd.Flags().StringVarP(&logPath, "log", "", "", "Path to log file")
+	startCmd.Flags().StringVarP(&logLevelFlag, logLevelFlagName, "", "", logLevelFlagUsage)
 	startCmd.Flags().IntVarP(&cacheSize, "cache_size", "", 0, "Enable cache with size items")
 	startCmd.Flags().StringVarP(&cdUID, cdUidFlagName, "", "", "Control D resolver uid")
 	startCmd.Flags().StringVarP(&cdOrg, cdOrgFlagName, "", "", "Control D provision token")
@@ -990,7 +995,7 @@ func initStopCmd() *cobra.Command {
 			}
 
 			if err := checkDeactivationPin(s, nil); isCheckDeactivationPinErr(err) {
-				os.Exit(deactivationPinInvalidExitCode)
+				os.Exit(deactivationPinExitCode(err))
 			}
 			if doTasks([]task{{s.Stop, true, "Stop"}}) {
 				if router.WaitProcessExited() {
@@ -1039,6 +1044,74 @@ func initStopCmd() *cobra.Command {
 	return stopCmd
 }
 
+// restartWithBetweenService is a service that runs stop, between and start as
+// one transaction. Only the Merlin service implements it: it holds a
+// cross-process lifecycle lock for the whole restart so that a concurrent
+// service-event hook or a second ctrld command cannot start or stop ctrld
+// half way through.
+type restartWithBetweenService interface {
+	RestartWith(between func() error) error
+}
+
+// cleanupAfterServiceStop undoes router and DNS changes after the service
+// stopped, and waits for the old process to exit where the router needs it.
+func cleanupAfterServiceStop(s service.Service, p *prog) {
+	p.router.Cleanup()
+	// Restore static DNS settings or DHCP, leaving adapter DNS
+	// ctrld did not set alone when the service intercepts.
+	p.resetDNSAfterServiceStop()
+	time.Sleep(time.Second)
+	if !router.WaitProcessExited() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
+	defer cancel()
+	for {
+		if status, _ := s.Status(); status == service.StatusStopped {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			mainLog.Load().Error().Msg("timeout while waiting for service to stop")
+			return
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+// restartService stops the service, runs cleanup and starts it again. It
+// reports whether the start succeeded. A restartWithBetweenService runs all
+// three under its own lifecycle lock.
+func restartService(s service.Service, cleanup func()) bool {
+	if tx, ok := s.(restartWithBetweenService); ok {
+		return doTasks([]task{{func() error {
+			return tx.RestartWith(func() error {
+				cleanup()
+				return nil
+			})
+		}, true, "Restart"}})
+	}
+	if !doTasks([]task{{s.Stop, true, "Stop"}}) {
+		return false
+	}
+	mainLog.Load().Debug().Msg("Running task Cleanup")
+	cleanup()
+	return doTasks([]task{{s.Start, true, "Start"}})
+}
+
+// restartServiceAfterUpgrade is restartService for a replaced binary: the
+// service is started even when stopping it failed, as before.
+func restartServiceAfterUpgrade(s service.Service, cleanup func()) bool {
+	if _, ok := s.(restartWithBetweenService); ok {
+		return restartService(s, cleanup)
+	}
+	if doTasks([]task{{s.Stop, true, "Stop"}}) {
+		mainLog.Load().Debug().Msg("Running task Cleanup")
+		cleanup()
+	}
+	return doTasks([]task{{s.Start, true, "Start"}})
+}
+
 func initRestartCmd() *cobra.Command {
 	restartCmd := &cobra.Command{
 		PreRun: func(cmd *cobra.Command, args []string) {
@@ -1083,50 +1156,7 @@ func initRestartCmd() *cobra.Command {
 			}
 
 			doRestart := func() bool {
-				tasks := []task{
-					{s.Stop, true, "Stop"},
-					{func() error {
-						p.router.Cleanup()
-						// Restore static DNS settings or DHCP, leaving adapter DNS
-						// ctrld did not set alone when the service intercepts.
-						p.resetDNSAfterServiceStop()
-						return nil
-					}, false, "Cleanup"},
-					{func() error {
-						time.Sleep(time.Second * 1)
-						return nil
-					}, false, "Waiting for service to stop"},
-				}
-				if doTasks(tasks) {
-
-					if router.WaitProcessExited() {
-						ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
-						defer cancel()
-
-					loop:
-						for {
-							select {
-							case <-ctx.Done():
-								mainLog.Load().Error().Msg("timeout while waiting for service to stop")
-								break loop
-							default:
-							}
-							time.Sleep(time.Second)
-							if status, _ := s.Status(); status == service.StatusStopped {
-								break
-							}
-						}
-					}
-				} else {
-					return false
-				}
-
-				tasks = []task{
-					{s.Start, true, "Start"},
-				}
-
-				return doTasks(tasks)
-
+				return restartService(s, func() { cleanupAfterServiceStop(s, p) })
 			}
 
 			if doRestart() {
@@ -1283,6 +1313,11 @@ func initStatusCmd() *cobra.Command {
 				for _, msg := range r.messages {
 					mainLog.Load().Notice().Msg(msg)
 				}
+				if ready {
+					if msg := networkBoundStatusMessage(runningNetworkBound(s)); msg != "" {
+						mainLog.Load().Notice().Msg(msg)
+					}
+				}
 				os.Exit(r.exitCode)
 			case service.StatusStopped:
 				mainLog.Load().Notice().Msg("Service is stopped")
@@ -1338,7 +1373,7 @@ NOTE: Uninstalling will set DNS to values provided by DHCP.`,
 				p.requiredMultiNICsConfig = ir.All
 			}
 			if err := checkDeactivationPin(s, nil); isCheckDeactivationPinErr(err) {
-				os.Exit(deactivationPinInvalidExitCode)
+				os.Exit(deactivationPinExitCode(err))
 			}
 			uninstall(p, s)
 			if cleanup {
@@ -1684,20 +1719,18 @@ func runUpgrade(action string, req upgradeRequest) {
 	case resp.StatusCode != http.StatusOK:
 		mainLog.Load().Fatal().Msgf("could not download binary: %s", http.StatusText(resp.StatusCode))
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDownloadBinarySize+1))
+	staged, err := stageNewBinary(t.bin, resp.Body)
 	if err != nil {
 		mainLog.Load().Fatal().Err(err).Msg("failed to download binary")
 	}
-	if len(data) > maxDownloadBinarySize {
-		mainLog.Load().Fatal().Msgf("downloaded binary is larger than %d bytes", maxDownloadBinarySize)
-	}
 	if req.version != "" {
-		if _, err := verifyDownloadedVersion(data, t.bin, req.version); err != nil {
+		if _, err := verifyDownloadedVersion(staged, req.version); err != nil {
+			removeStagedBinary(staged)
 			mainLog.Load().Fatal().Err(err).Msg("downloaded binary is not the requested version, nothing was changed")
 		}
 	}
 	warnVersionTargetOverride(req, runningVersionTarget)
-	t.install(action, data)
+	t.install(action)
 }
 
 // binarySwitch replaces the installed ctrld binary and restarts the service
@@ -1740,12 +1773,12 @@ func newBinarySwitch() *binarySwitch {
 	return &binarySwitch{bin: bin, oldBin: bin + oldBinSuffix, p: p, s: s, svcInstalled: svcInstalled}
 }
 
-// install makes data the installed binary and restarts the service on it.
-// action names the change in log messages.
-func (t *binarySwitch) install(action string, data []byte) {
+// install makes the binary stageNewBinary wrote the installed binary, and
+// restarts the service on it. action names the change in log messages.
+func (t *binarySwitch) install(action string) {
 	fromVer := curVersion()
 	mainLog.Load().Debug().Msg("Updating current binary")
-	if err := selfupdate.Apply(bytes.NewReader(data), selfupdate.Options{TargetPath: t.bin, OldSavePath: t.oldBin}); err != nil {
+	if err := commitStagedBinary(t.bin, t.oldBin); err != nil {
 		if rerr := selfupdate.RollbackError(err); rerr != nil {
 			mainLog.Load().Error().Err(rerr).Msg("could not rollback old binary")
 		}
@@ -1757,46 +1790,7 @@ func (t *binarySwitch) install(action string, data []byte) {
 		if !t.svcInstalled {
 			return true
 		}
-		tasks := []task{
-			{s.Stop, true, "Stop"},
-			{func() error {
-				p.router.Cleanup()
-				// Restore static DNS settings or DHCP, leaving adapter DNS
-				// ctrld did not set alone when the service intercepts.
-				p.resetDNSAfterServiceStop()
-				return nil
-			}, false, "Cleanup"},
-			{func() error {
-				time.Sleep(time.Second * 1)
-				return nil
-			}, false, "Waiting for service to stop"},
-		}
-		if doTasks(tasks) {
-
-			if router.WaitProcessExited() {
-				ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
-				defer cancel()
-
-			loop:
-				for {
-					select {
-					case <-ctx.Done():
-						mainLog.Load().Error().Msg("timeout while waiting for service to stop")
-						break loop
-					default:
-					}
-					time.Sleep(time.Second)
-					if status, _ := s.Status(); status == service.StatusStopped {
-						break
-					}
-				}
-			}
-		}
-
-		tasks = []task{
-			{s.Start, true, "Start"},
-		}
-		if doTasks(tasks) {
+		if restartServiceAfterUpgrade(s, func() { cleanupAfterServiceStop(s, p) }) {
 			if dir, err := socketDir(); err == nil {
 				// Only a ready service counts: a build that starts but
 				// never becomes ready must be rolled back.
@@ -1811,19 +1805,6 @@ func (t *binarySwitch) install(action string, data []byte) {
 	if t.svcInstalled {
 		mainLog.Load().Debug().Msg("Restarting ctrld service using new binary")
 	}
-	if doRestart() {
-		_ = os.Remove(t.oldBin)
-		_ = os.Chmod(t.bin, 0755)
-		ver, err := binaryVersionFn(t.bin)
-		if err != nil {
-			mainLog.Load().Warn().Err(err).Msg("Failed to get new binary version")
-			ver = "unknown version"
-		}
-		logVersionChange(action, fromVer, ver)
-		return
-	}
-
-	mainLog.Load().Warn().Msgf("%s failed: the new binary did not become ready", capitalize(action))
 	stop := func() error {
 		if !t.svcInstalled {
 			return nil
@@ -1836,6 +1817,33 @@ func (t *binarySwitch) install(action string, data []byte) {
 		p.router.Cleanup()
 		p.resetDNSAfterServiceStop()
 		return nil
+	}
+	t.finish(action, fromVer, doRestart, stop)
+}
+
+// finish restarts the service on the committed binary and keeps the binary only
+// if the service becomes ready and then stays up; otherwise it rolls back with
+// stop and restart. Split from install so the decision can be tested with a
+// fake service.
+func (t *binarySwitch) finish(action, fromVer string, doRestart func() bool, stop func() error) {
+	if doRestart() {
+		_ = os.Chmod(t.bin, 0755)
+		// The probe is retried: on a router that does not overcommit memory, a
+		// second Go process started while the new service is starting can be
+		// refused memory and killed, which says nothing about the binary.
+		ver, err := binaryVersionWithRetry(t.bin, binaryVersionTimeout)
+		if err != nil {
+			mainLog.Load().Warn().Err(err).Msg("Failed to get new binary version")
+			ver = "unknown version"
+		}
+		if !t.svcInstalled || serviceStayedUp(t.s, doRestart) {
+			_ = os.Remove(t.oldBin)
+			logVersionChange(action, fromVer, ver)
+			return
+		}
+		mainLog.Load().Warn().Msgf("%s failed: the new service stopped after it became ready", capitalize(action))
+	} else {
+		mainLog.Load().Warn().Msgf("%s failed: the new binary did not become ready", capitalize(action))
 	}
 	if err := rollbackToPreviousBinary(t.bin, t.oldBin, stop, doRestart); err != nil {
 		mainLog.Load().Error().Err(err).Msg("Rollback did not complete")

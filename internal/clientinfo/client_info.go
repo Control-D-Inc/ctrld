@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -118,7 +119,11 @@ func (t *Table) AddLeaseFile(name string, format ctrld.LeaseFileFormat) {
 	if !t.discoverDHCP() {
 		return
 	}
-	clientInfoFiles[name] = format
+	name = filepath.Clean(name)
+	setLeaseFile(name, format)
+	if t.dhcp != nil {
+		_ = t.dhcp.addLeaseFile(name, format)
+	}
 }
 
 // RefreshLoop runs all the refresher to update new client info data.
@@ -249,6 +254,7 @@ func (t *Table) init() {
 			t.ipResolvers = append(t.ipResolvers, t.dhcp)
 			t.macResolvers = append(t.macResolvers, t.dhcp)
 			t.hostnameResolvers = append(t.hostnameResolvers, t.dhcp)
+			t.refreshers = append(t.refreshers, t.dhcp)
 		}
 		go t.dhcp.watchChanges()
 	}
