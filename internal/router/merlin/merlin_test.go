@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Control-D-Inc/ctrld"
 	"github.com/Control-D-Inc/ctrld/internal/router/dnsmasq"
@@ -717,5 +718,149 @@ func Test_reconcilePreviousIntegration(t *testing.T) {
 				t.Errorf("cleanup calls = %d, want %d", calls, tc.calls)
 			}
 		})
+	}
+}
+
+// stubDnsmasqRestart replaces the router commands used by restartDNSMasq.
+// rcService is called on every rc_service read; sleeps counts poll pauses.
+func stubDnsmasqRestart(t *testing.T, rcService func() (string, error), running func() bool) (restarts, sleeps *int) {
+	t.Helper()
+	oldRun, oldRead, oldRunning, oldSleep := runServiceRestartDNSMasq, readRCService, dnsmasqRunning, dnsmasqPollSleep
+	t.Cleanup(func() {
+		runServiceRestartDNSMasq, readRCService, dnsmasqRunning, dnsmasqPollSleep = oldRun, oldRead, oldRunning, oldSleep
+	})
+	restarts, sleeps = new(int), new(int)
+	runServiceRestartDNSMasq = func() ([]byte, error) { *restarts++; return []byte("\nDone.\n"), nil }
+	readRCService = rcService
+	dnsmasqRunning = running
+	dnsmasqPollSleep = func(time.Duration) { *sleeps++ }
+	return restarts, sleeps
+}
+
+func Test_restartDNSMasqWaitsForQueuedRestart(t *testing.T) {
+	reads := 0
+	// The firmware keeps restart_dnsmasq queued for three reads, as on a
+	// GT-AX6000 where "service restart_dnsmasq; nvram get rc_service" still
+	// prints restart_dnsmasq.
+	restarts, sleeps := stubDnsmasqRestart(t, func() (string, error) {
+		reads++
+		if reads <= 3 {
+			return "restart_dnsmasq", nil
+		}
+		return "", nil
+	}, func() bool { return true })
+
+	if err := restartDNSMasq(); err != nil {
+		t.Fatal(err)
+	}
+	if *restarts != 1 {
+		t.Fatalf("restarts = %d, want 1", *restarts)
+	}
+	if reads != 4 || *sleeps != 3 {
+		t.Fatalf("reads = %d, sleeps = %d; want 4 and 3", reads, *sleeps)
+	}
+}
+
+func Test_restartDNSMasqWaitsForDnsmasqProcess(t *testing.T) {
+	checks := 0
+	_, sleeps := stubDnsmasqRestart(t, func() (string, error) { return "", nil }, func() bool {
+		checks++
+		return checks > 2
+	})
+	if err := restartDNSMasq(); err != nil {
+		t.Fatal(err)
+	}
+	if *sleeps != 2 {
+		t.Fatalf("sleeps = %d, want 2", *sleeps)
+	}
+}
+
+func Test_restartDNSMasqIgnoresOtherQueuedEvents(t *testing.T) {
+	_, sleeps := stubDnsmasqRestart(t, func() (string, error) { return "restart_firewall", nil }, func() bool { return true })
+	if err := restartDNSMasq(); err != nil {
+		t.Fatal(err)
+	}
+	if *sleeps != 0 {
+		t.Fatalf("sleeps = %d, want 0", *sleeps)
+	}
+}
+
+func Test_restartDNSMasqTimesOut(t *testing.T) {
+	_, sleeps := stubDnsmasqRestart(t, func() (string, error) { return "restart_dnsmasq", nil }, func() bool { return true })
+	err := restartDNSMasq()
+	if err == nil || !strings.Contains(err.Error(), "did not finish") {
+		t.Fatalf("err = %v, want timeout", err)
+	}
+	if *sleeps != dnsmasqRestartPolls {
+		t.Fatalf("sleeps = %d, want %d", *sleeps, dnsmasqRestartPolls)
+	}
+}
+
+func Test_restartDNSMasqReturnsRCServiceReadError(t *testing.T) {
+	stubDnsmasqRestart(t, func() (string, error) { return "", errors.New("nvram failed") }, func() bool { return true })
+	if err := restartDNSMasq(); err == nil || !strings.Contains(err.Error(), "nvram failed") {
+		t.Fatalf("err = %v, want nvram error", err)
+	}
+}
+
+func Test_rcServicePending(t *testing.T) {
+	tests := []struct {
+		rc   string
+		want bool
+	}{
+		{"", false},
+		{"restart_dnsmasq", true},
+		{"restart_firewall;restart_dnsmasq", true},
+		{"restart_dnsmasq 1", true},
+		{"restart_dnsmasq_sdn", false},
+		{"start_dnsmasq", false},
+	}
+	for _, tc := range tests {
+		if got := rcServicePending(tc.rc, "restart_dnsmasq"); got != tc.want {
+			t.Errorf("rcServicePending(%q) = %v, want %v", tc.rc, got, tc.want)
+		}
+	}
+}
+
+func Test_waitDnsmasqConfigUsesCtrldSeesLateRewrite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dnsmasq.conf")
+	// The firmware's own config, before the postconf hook ran.
+	if err := os.WriteFile(path, []byte("no-resolv\nservers-file=/tmp/resolv.dnsmasq\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stubDnsmasqRestart(t, func() (string, error) { return "", nil }, func() bool { return true })
+	sleeps := 0
+	dnsmasqPollSleep = func(time.Duration) {
+		sleeps++
+		if sleeps == 2 {
+			hooked := "no-resolv\nserver=127.0.0.1#5354\nadd-mac\nadd-subnet=32,128\ncache-size=0\n"
+			if err := os.WriteFile(path, []byte(hooked), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	m := New(&ctrld.Config{Listener: map[string]*ctrld.ListenerConfig{"0": {IP: "0.0.0.0", Port: 5354}}})
+	ok, err := m.waitDnsmasqConfigUsesCtrld(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatal("late hook rewrite was not seen; ctrld would fall back to the full config copy")
+	}
+}
+
+func Test_waitDnsmasqConfigUsesCtrldGivesUp(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dnsmasq.conf")
+	if err := os.WriteFile(path, []byte("no-resolv\nserver=1.1.1.1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, sleeps := stubDnsmasqRestart(t, func() (string, error) { return "", nil }, func() bool { return true })
+	m := New(&ctrld.Config{Listener: map[string]*ctrld.ListenerConfig{"0": {IP: "0.0.0.0", Port: 5354}}})
+	ok, err := m.waitDnsmasqConfigUsesCtrld(path)
+	if err != nil || ok {
+		t.Fatalf("ok = %v, err = %v; want false, nil", ok, err)
+	}
+	if *sleeps != dnsmasqConfigPolls {
+		t.Fatalf("sleeps = %d, want %d", *sleeps, dnsmasqConfigPolls)
 	}
 }

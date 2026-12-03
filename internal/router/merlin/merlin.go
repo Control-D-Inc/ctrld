@@ -208,20 +208,22 @@ func (m *Merlin) Setup() (retErr error) {
 		return err
 	}
 
-	mainOK, err := m.dnsmasqConfigUsesCtrld(dnsmasq.MerlinConfPath)
+	mainOK, err := m.waitDnsmasqConfigUsesCtrld(dnsmasq.MerlinConfPath)
 	if err != nil {
 		return err
 	}
 	if !mainOK {
 		// Compatibility fallback for older Merlin devices where postconf is
 		// known not to execute. Never overwrite an unowned user config.
+		ctrld.ProxyLogger.Load().Warn().Msgf("dnsmasq.postconf was not applied to %s after restart_dnsmasq; using the full config copy at %s",
+			dnsmasq.MerlinConfPath, dnsmasq.MerlinJffsConfPath)
 		if err := m.setupMainDnsmasqFallback(); err != nil {
 			return err
 		}
 		if err := restartDNSMasq(); err != nil {
 			return err
 		}
-		mainOK, err = m.dnsmasqConfigUsesCtrld(dnsmasq.MerlinConfPath)
+		mainOK, err = m.waitDnsmasqConfigUsesCtrld(dnsmasq.MerlinConfPath)
 		if err != nil {
 			return err
 		}
@@ -234,7 +236,7 @@ func (m *Merlin) Setup() (retErr error) {
 	// Merlin 3006. Their supported extension point is dnsmasq-sdn.postconf;
 	// full /jffs/configs/dnsmasq-N.conf files are not consumed by Merlin.
 	for _, path := range dnsmasq.AdditionalConfigFiles() {
-		ok, err := m.dnsmasqConfigUsesCtrld(path)
+		ok, err := m.waitDnsmasqConfigUsesCtrld(path)
 		if err != nil {
 			return err
 		}
@@ -301,7 +303,7 @@ func (m *Merlin) Cleanup() error {
 			return routerState(errors.Join(append(fileErrs, err)...))
 		}
 	}
-	if err := restartDNSMasq(); err != nil {
+	if err := queueDNSMasqRestart(); err != nil {
 		return routerState(errors.Join(append(fileErrs, err)...))
 	}
 
@@ -327,6 +329,26 @@ func removeLegacyDnsmasqCopies(confDir string, additional []string) []error {
 		}
 	}
 	return errs
+}
+
+// waitDnsmasqConfigUsesCtrld checks a generated dnsmasq config until it
+// forwards to ctrld, for a bounded time.
+//
+// Run it only after restartDNSMasq has returned. Other router add-ons can
+// queue their own dnsmasq restart right after ctrld's, so the config can be
+// rewritten again for a short time. A config that still does not use ctrld at
+// the end means the hook was not applied.
+func (m *Merlin) waitDnsmasqConfigUsesCtrld(path string) (bool, error) {
+	for i := 0; ; i++ {
+		ok, err := m.dnsmasqConfigUsesCtrld(path)
+		if err != nil || ok {
+			return ok, err
+		}
+		if i >= dnsmasqConfigPolls {
+			return false, nil
+		}
+		dnsmasqPollSleep(dnsmasqPollInterval)
+	}
 }
 
 // dnsmasqConfigUsesCtrld reports whether a generated dnsmasq config forwards
@@ -717,13 +739,92 @@ func cleanupDnsmasqPostconf(path string) error {
 	return atomicWriteFile(path, update.data, 0750)
 }
 
-// restartDNSMasq restarts the dnsmasq service by executing the appropriate system command using "service".
-// Returns an error if the command fails or if there is an issue processing the command output.
+// These are variables so tests can replace the router commands and timing.
+var (
+	runServiceRestartDNSMasq = func() ([]byte, error) {
+		return exec.Command("service", "restart_dnsmasq").CombinedOutput()
+	}
+	readRCService = func() (string, error) {
+		return nvram.Run("get", "rc_service")
+	}
+	dnsmasqRunning = func() bool {
+		out, _ := exec.Command("pidof", "dnsmasq").CombinedOutput()
+		return len(bytes.TrimSpace(out)) > 0
+	}
+	dnsmasqPollSleep = time.Sleep
+)
+
+const (
+	dnsmasqPollInterval = 250 * time.Millisecond
+	// dnsmasqRestartPolls bounds the wait for the firmware to finish a
+	// restart_dnsmasq request: 120 * 250ms = 30s.
+	dnsmasqRestartPolls = 120
+	// dnsmasqConfigPolls bounds the wait for a generated config to show the
+	// ctrld hook: 40 * 250ms = 10s.
+	dnsmasqConfigPolls = 40
+)
+
+// restartDNSMasq restarts dnsmasq and waits until the firmware has finished.
+//
+// "service restart_dnsmasq" only queues the request: it calls notify_rc(),
+// which stores the event in the rc_service NVRAM key, signals init and
+// returns. init then rewrites /etc/dnsmasq.conf, runs the postconf hooks and
+// starts the main and SDN dnsmasq instances, and clears rc_service when it is
+// done. Checking the generated config before that reads a stale, empty or
+// half-written file.
+//
+// Only Setup waits, because it checks the generated config next. Cleanup
+// keeps using queueDNSMasqRestart: PreRun runs it at boot, when init can be
+// busy for longer than the wait, and a timeout there would stop ctrld.
 func restartDNSMasq() error {
-	if out, err := exec.Command("service", "restart_dnsmasq").CombinedOutput(); err != nil {
+	if err := queueDNSMasqRestart(); err != nil {
+		return err
+	}
+	return waitDNSMasqRestart()
+}
+
+// queueDNSMasqRestart asks the firmware to restart dnsmasq and returns
+// without waiting for the restart to finish.
+func queueDNSMasqRestart() error {
+	if out, err := runServiceRestartDNSMasq(); err != nil {
 		return fmt.Errorf("restart_dnsmasq: %s, %w", string(out), err)
 	}
 	return nil
+}
+
+// waitDNSMasqRestart waits until no restart_dnsmasq request is pending in
+// rc_service and dnsmasq is running again.
+func waitDNSMasqRestart() error {
+	var rc string
+	for i := 0; ; i++ {
+		var err error
+		rc, err = readRCService()
+		if err != nil {
+			return fmt.Errorf("read rc_service while waiting for restart_dnsmasq: %w", err)
+		}
+		if !rcServicePending(rc, "restart_dnsmasq") && dnsmasqRunning() {
+			return nil
+		}
+		if i >= dnsmasqRestartPolls {
+			break
+		}
+		dnsmasqPollSleep(dnsmasqPollInterval)
+	}
+	if rcServicePending(rc, "restart_dnsmasq") {
+		return fmt.Errorf("restart_dnsmasq did not finish within %s (rc_service=%q)", dnsmasqRestartPolls*dnsmasqPollInterval, rc)
+	}
+	return fmt.Errorf("dnsmasq is not running %s after restart_dnsmasq", dnsmasqRestartPolls*dnsmasqPollInterval)
+}
+
+// rcServicePending reports whether event is queued in an rc_service value.
+// rc_service holds ";"-separated commands whose first word is the event.
+func rcServicePending(rcService, event string) bool {
+	for _, cmd := range strings.Split(rcService, ";") {
+		if f := strings.Fields(cmd); len(f) > 0 && f[0] == event {
+			return true
+		}
+	}
+	return false
 }
 
 // merlinExactLineBounds finds marker only when it occupies a complete line.
