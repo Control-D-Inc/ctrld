@@ -2,7 +2,9 @@ package ctrld
 
 import (
 	"context"
+	"errors"
 	"net"
+	"net/netip"
 	"slices"
 	"sync"
 	"testing"
@@ -46,10 +48,18 @@ func Test_osResolver_NoControlDQuerySkipsControlDNameservers(t *testing.T) {
 	})
 	var mu sync.Mutex
 	var servers []string
+	// A LAN answer makes resolve return at once and cancel the other
+	// exchanges, some of which may not have reached this stub yet. So LAN
+	// servers fail and public servers answer: resolve then waits for every
+	// exchange, and servers is complete when Resolve returns.
 	resolver.exchangeDNS = func(_ context.Context, msg *dns.Msg, server string, _ net.IP) (*dns.Msg, time.Duration, error) {
 		mu.Lock()
 		servers = append(servers, server)
 		mu.Unlock()
+		host, _, _ := net.SplitHostPort(server)
+		if isLanAddr(netip.MustParseAddr(host)) {
+			return nil, 0, errors.New("LAN nameserver unreachable")
+		}
 		answer := new(dns.Msg)
 		answer.SetReply(msg)
 		answer.Answer = append(answer.Answer, &dns.A{
@@ -60,12 +70,14 @@ func Test_osResolver_NoControlDQuerySkipsControlDNameservers(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name        string
-		ctx         func(context.Context) context.Context
-		wantControl bool
+		name string
+		ctx  func(context.Context) context.Context
+		want []string
 	}{
-		{"LAN mark only (before #779)", LanQueryCtx, true},
-		{"LAN mark and no Control D", func(ctx context.Context) context.Context { return NoControlDQueryCtx(LanQueryCtx(ctx)) }, false},
+		{"LAN mark only (before #779)", LanQueryCtx,
+			[]string{"1.1.1.1:53", "10.10.10.1:53", "10.225.66.179:53", "76.76.2.22:53"}},
+		{"LAN mark and no Control D", func(ctx context.Context) context.Context { return NoControlDQueryCtx(LanQueryCtx(ctx)) },
+			[]string{"1.1.1.1:53", "10.10.10.1:53", "10.225.66.179:53"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mu.Lock()
@@ -76,16 +88,11 @@ func Test_osResolver_NoControlDQuerySkipsControlDNameservers(t *testing.T) {
 			if _, err := resolver.Resolve(tc.ctx(context.Background()), msg); err != nil {
 				t.Fatal(err)
 			}
-			// Resolve returns on the first answer; give the other exchanges
-			// time to record their server.
-			time.Sleep(50 * time.Millisecond)
 			mu.Lock()
-			defer mu.Unlock()
-			if got := slices.Contains(servers, "76.76.2.22:53"); got != tc.wantControl {
-				t.Fatalf("sent to 76.76.2.22 = %v, want %v (servers %v)", got, tc.wantControl, servers)
-			}
-			if !tc.wantControl && !slices.Contains(servers, "1.1.1.1:53") {
-				t.Fatalf("other public nameserver not queried: %v", servers)
+			got := slices.Compact(slices.Sorted(slices.Values(servers)))
+			mu.Unlock()
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("queried %v, want %v", got, tc.want)
 			}
 		})
 	}
