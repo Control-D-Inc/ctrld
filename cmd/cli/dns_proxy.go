@@ -169,6 +169,7 @@ func (p *prog) addCachedResponse(key dnscache.Key, answer *dns.Msg) {
 		expired = now.Add(time.Duration(bounded) * time.Second)
 	}
 	setCachedAnswerTTL(answer, now, expired)
+	stripMacOption(answer)
 	cache.Add(key, dnscache.NewValue(answer, expired))
 }
 
@@ -211,6 +212,7 @@ func (p *prog) addVPNDNSCachedResponse(cache dnscache.Cacher, req *dns.Msg, upst
 	now := time.Now()
 	expire := now.Add(p.vpnDNSCacheLifetime(answer))
 	setCachedAnswerTTL(answer, now, expire)
+	stripMacOption(answer)
 	for _, upstream := range upstreams {
 		cache.Add(dnscache.NewKey(req, upstream), dnscache.NewValue(answer, expire))
 	}
@@ -1726,6 +1728,60 @@ func ipAndMacFromMsg(msg *dns.Msg) (string, string) {
 		}
 	}
 	return ip, mac
+}
+
+// stripMacOption removes the dnsmasq MAC option (EDNS0_OPTION_MAC) from the
+// OPT record of msg. ctrld forwards the option of the client to the upstream,
+// and an upstream can echo it back. The echoed option names the client that
+// asked first, so it must not reach another client from the cache, nor go
+// back to any client: dnsmasq adds the option for the upstream only.
+func stripMacOption(msg *dns.Msg) {
+	opt := msg.IsEdns0()
+	if opt == nil {
+		return
+	}
+	opts := opt.Option[:0:0]
+	for _, o := range opt.Option {
+		if e, ok := o.(*dns.EDNS0_LOCAL); ok && e.Code == EDNS0_OPTION_MAC {
+			continue
+		}
+		opts = append(opts, o)
+	}
+	if len(opts) != len(opt.Option) {
+		opt.Option = opts
+	}
+}
+
+// clientReply returns answer as it is sent to the client that sent request.
+// The reply carries no MAC option (see stripMacOption), and no OPT record if
+// the request had none (RFC 6891 §7): a cached answer keeps the OPT record of
+// the query that filled the cache. answer is not modified; a copy is returned
+// when a change is needed.
+func clientReply(request, answer *dns.Msg) *dns.Msg {
+	opt := answer.IsEdns0()
+	if opt == nil {
+		return answer
+	}
+	if request.IsEdns0() == nil {
+		reply := answer.Copy()
+		extra := reply.Extra[:0:0]
+		for _, rr := range reply.Extra {
+			if _, ok := rr.(*dns.OPT); ok {
+				continue
+			}
+			extra = append(extra, rr)
+		}
+		reply.Extra = extra
+		return reply
+	}
+	for _, o := range opt.Option {
+		if e, ok := o.(*dns.EDNS0_LOCAL); ok && e.Code == EDNS0_OPTION_MAC {
+			reply := answer.Copy()
+			stripMacOption(reply)
+			return reply
+		}
+	}
+	return answer
 }
 
 // stripClientSubnet removes EDNS0_SUBNET from DNS message if the IP is RFC1918 or loopback address,
@@ -3472,7 +3528,10 @@ type udpSizeResponseWriter struct {
 	request *dns.Msg
 }
 
+// WriteMsg writes the client reply of answer (see clientReply), truncated to
+// the UDP size of the request when the client uses UDP.
 func (w udpSizeResponseWriter) WriteMsg(answer *dns.Msg) error {
+	answer = clientReply(w.request, answer)
 	if _, ok := w.RemoteAddr().(*net.UDPAddr); !ok {
 		return w.ResponseWriter.WriteMsg(answer)
 	}
