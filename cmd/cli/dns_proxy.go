@@ -3488,6 +3488,9 @@ func (w udpSizeResponseWriter) WriteMsg(answer *dns.Msg) error {
 	// Never mutate the original upstream or cached message.
 	reply := answer.Copy()
 	reply.Truncate(size)
+	// Truncate clears Compress when the uncompressed reply fits within size.
+	// Keep compression if the answer asked for it, as before Truncate was used.
+	reply.Compress = reply.Compress || answer.Compress
 
 	return w.ResponseWriter.WriteMsg(reply)
 }
