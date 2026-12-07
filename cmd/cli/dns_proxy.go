@@ -1368,11 +1368,13 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 		ctrld.Log(ctx, mainLog.Load().Debug(), "internal domain resolvers did not resolve the query; trying network resolvers")
 		answer, negative := p.resolveInternalDomainOnNetwork(ctx, req.msg)
 		if answer != nil {
+			// The network's answer stands in for the organization resolver
+			// while it is out of reach, so neither the host nor ctrld keeps it
+			// past that: the TTL is capped, and ctrld does not cache it. A
+			// cached copy would sit under the organization resolver's cache key
+			// and be served after the resolver is reachable again.
+			capInternalDomainNetworkTTL(answer)
 			answer.Compress = true
-			if cacheable {
-				p.addCachedResponse(dnscache.NewKey(req.msg, upstreams[0]), answer)
-				ctrld.Log(ctx, mainLog.Load().Debug(), "add cached response")
-			}
 			hostname := ""
 			if req.ci != nil {
 				hostname = req.ci.Hostname
@@ -1383,9 +1385,9 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 		}
 		if negative = betterInternalDomainNegative(internalNegative, negative); negative != nil {
 			ctrld.Log(ctx, mainLog.Load().Debug(), "no resolver resolved the internal domain; returning %s", dns.RcodeToString[negative.Rcode])
-			// See capInternalDomainNegativeTTL: the host must not keep this
+			// See capInternalDomainNetworkTTL: the host must not keep this
 			// answer once the organization resolver is reachable again.
-			capInternalDomainNegativeTTL(negative)
+			capInternalDomainNetworkTTL(negative)
 			negative.Compress = true
 			res.answer = negative
 			return res
@@ -2506,6 +2508,12 @@ func (p *prog) handleNetworkChange(delta *networkChangeDelta, isMajorChange bool
 	p.refreshLogHeader()
 	describeInterfaceChanges(changes, interfaceMetaFor)
 	logInterfaceChanges(transitionID, changes)
+	// Before the outcome is decided: a VPN tunnel is not a valid interface, so
+	// its arrival ends as an ignored change, and the first lookup through it
+	// can arrive within seconds (see resetDownInternalDomainFallbackUpstreams).
+	if networkGainedReach(changes) {
+		p.resetDownInternalDomainFallbackUpstreams(internalDomainResetInterface)
+	}
 
 	p.handleDNS64NetworkChange(delta, isMajorChange)
 	p.markOSResolverStaleOnLoss(delta)

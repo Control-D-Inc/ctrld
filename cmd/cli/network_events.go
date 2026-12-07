@@ -45,6 +45,8 @@ func (p *prog) noteHostWoke(source string, gap time.Duration, state *netmon.Stat
 	// Connections opened before the sleep are likely dead, on the same
 	// network too, once a NAT or the server dropped them.
 	p.renewUpstreamConnections()
+	// The host can wake on another network, or with the VPN reconnected.
+	p.resetDownInternalDomainFallbackUpstreams(internalDomainResetWake)
 	p.wake.note(now, wakeReport{source: source, gap: gap, state: state}, logHostWoke)
 }
 

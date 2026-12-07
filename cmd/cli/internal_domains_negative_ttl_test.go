@@ -92,8 +92,8 @@ func TestInternalDomainsFallbackNXDOMAINHasShortNegativeLifetime(t *testing.T) {
 	if got := len(network.questions()); got != 1 {
 		t.Fatalf("network resolver asked %d times, want the fallback once", got)
 	}
-	if got := negativeLifetime(t, res.answer); got > internalDomainNegativeTTL {
-		t.Errorf("negative lifetime = %ds, want at most %ds so the host asks again soon", got, internalDomainNegativeTTL)
+	if got := negativeLifetime(t, res.answer); got > internalDomainNetworkTTL {
+		t.Errorf("negative lifetime = %ds, want at most %ds so the host asks again soon", got, internalDomainNetworkTTL)
 	}
 }
 
@@ -105,12 +105,12 @@ func TestCapInternalDomainNegativeTTLLeavesOthersAlone(t *testing.T) {
 	m.SetRcode(new(dns.Msg).SetQuestion("host.corp.example.", dns.TypeA), dns.RcodeNameError)
 	soa, _ := dns.NewRR(". 3600 IN SOA a.root-servers.net. nstld.verisign-grs.com. 1 1800 900 604800 2")
 	m.Ns = append(m.Ns, soa)
-	capInternalDomainNegativeTTL(m)
+	capInternalDomainNetworkTTL(m)
 	s := m.Ns[0].(*dns.SOA)
-	if s.Hdr.Ttl != internalDomainNegativeTTL || s.Minttl != 2 {
-		t.Errorf("SOA ttl/minimum = %d/%d, want %d/2: only values above the cap change", s.Hdr.Ttl, s.Minttl, internalDomainNegativeTTL)
+	if s.Hdr.Ttl != internalDomainNetworkTTL || s.Minttl != 2 {
+		t.Errorf("SOA ttl/minimum = %d/%d, want %d/2: only values above the cap change", s.Hdr.Ttl, s.Minttl, internalDomainNetworkTTL)
 	}
-	capInternalDomainNegativeTTL(nil) // must not panic
+	capInternalDomainNetworkTTL(nil) // must not panic
 }
 
 // The organization resolver answered: its NOERROR keeps its own TTL.
