@@ -34,6 +34,13 @@ const (
 	queryHealthMessage = "Query health"
 )
 
+// Results of the router setup that runs once ctrld has started. A host that
+// runs no router setup keeps an empty value and logs no router_setup field.
+const (
+	routerSetupOK     = "ok"
+	routerSetupFailed = "failed"
+)
+
 // queryHealthTick is the time between two evaluations. A test shortens it.
 var queryHealthTick = time.Minute
 
@@ -58,6 +65,12 @@ type queryHealth struct {
 	// held, so one noisy minute opens no event.
 	pendingClass string
 	pendingTicks int
+	// routerSetup is the result of the router setup of this run. A failed
+	// setup leaves the router's DNS server off ctrld, so clients send it no
+	// queries and the query counts alone would grade the run healthy.
+	// routerSetupChanged makes the next evaluate report the new result.
+	routerSetup        string
+	routerSetupChanged bool
 }
 
 // queryHealthEvent holds the class and the counters of one window.
@@ -71,6 +84,7 @@ type queryHealthEvent struct {
 	UpstreamsDown int
 	BypassActive  bool
 	CacheHitRatio float64
+	RouterSetup   string
 }
 
 func newQueryHealth() *queryHealth {
@@ -113,6 +127,24 @@ func (q *queryHealth) countFailedQuery() {
 	q.failedQueries++
 }
 
+// setRouterSetup records the result of the router setup. The next evaluate
+// reports it, without waiting for a sample or for the end of the window.
+func (q *queryHealth) setRouterSetup(err error) {
+	if q == nil {
+		return
+	}
+	result := routerSetupOK
+	if err != nil {
+		result = routerSetupFailed
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.routerSetup != result {
+		q.routerSetup = result
+		q.routerSetupChanged = true
+	}
+}
+
 func (q *queryHealth) countFailure(class string) {
 	if q == nil {
 		return
@@ -138,8 +170,12 @@ func (q *queryHealth) evaluate(now time.Time, upstreamsDown int, bypassActive bo
 	if q.windowStart.IsZero() {
 		q.windowStart = now
 	}
+	class := healthClass(q.queries, q.failedQueries)
+	if q.routerSetup == routerSetupFailed {
+		class = queryHealthFailing
+	}
 	event := queryHealthEvent{
-		Class:         healthClass(q.queries, q.failedQueries),
+		Class:         class,
 		WindowSeconds: int(q.window / time.Second),
 		Queries:       q.queries,
 		CacheHits:     q.cacheHits,
@@ -148,15 +184,17 @@ func (q *queryHealth) evaluate(now time.Time, upstreamsDown int, bypassActive bo
 		UpstreamsDown: upstreamsDown,
 		BypassActive:  bypassActive,
 		CacheHitRatio: shareOf(q.cacheHits, q.queries),
+		RouterSetup:   q.routerSetup,
 	}
 	// The end of a window always reports, so a quiet daemon stays visible and
 	// no window is lost after an early report. A class change waits for a
 	// sample and for a second tick.
 	windowEnded := !now.Before(q.windowStart.Add(q.window))
-	emit := q.lastClass == "" || windowEnded || q.classChangeHolds(event.Class)
+	emit := q.lastClass == "" || windowEnded || q.routerSetupChanged || q.classChangeHolds(event.Class)
 	if emit {
 		q.lastClass = event.Class
 		q.pendingClass, q.pendingTicks = "", 0
+		q.routerSetupChanged = false
 	}
 	if windowEnded {
 		q.startWindow(now)
@@ -195,8 +233,11 @@ func (q *queryHealth) log(event queryHealthEvent) {
 	if q == nil {
 		return
 	}
-	journal(mainLog.Load().Info()).
-		Str("class", event.Class).
+	e := journal(mainLog.Load().Info())
+	if event.RouterSetup != "" {
+		e = e.Str("router_setup", event.RouterSetup)
+	}
+	e.Str("class", event.Class).
 		Int("window_s", event.WindowSeconds).
 		Uint64("queries", event.Queries).
 		Uint64("cache_hits", event.CacheHits).

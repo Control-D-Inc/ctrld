@@ -583,9 +583,11 @@ func run(appCallback *AppCallback, stopCh chan struct{}) {
 		if iface != "" {
 			p.onStarted = append(p.onStarted, func() {
 				mainLog.Load().Debug().Msg("router setup on start")
-				if err := p.router.Setup(); err != nil {
+				err := p.router.Setup()
+				if err != nil {
 					mainLog.Load().Error().Err(err).Msg("could not configure router")
 				}
+				p.health.setRouterSetup(err)
 			})
 			p.onStopped = append(p.onStopped, func() {
 				mainLog.Load().Debug().Msg("router cleanup on stop")
