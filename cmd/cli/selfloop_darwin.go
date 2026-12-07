@@ -124,8 +124,9 @@ var listPFAnchorsFn = func() ([]string, string) {
 	return parsePFAnchors(out, pfAnchorName), code
 }
 
-// addSelfLoopHostContext adds what explains a broken pf group exemption, and
-// other DNS intercept failures: the group number pf loaded and its counter,
+// addSelfLoopHostContext adds what can explain a self loop, and other DNS
+// intercept failures: the group number pf loaded and its counter (every
+// packet the blanket group rule matched, not only port-53 queries),
 // the group number(s) the name resolves to, the process's effective GID, and
 // the software that can take over, filter or redirect DNS traffic: system
 // extensions, Network Extension configurations (including app-bundled and

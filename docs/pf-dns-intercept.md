@@ -325,6 +325,55 @@ Adding an explicit check is tracked as follow-up: `pfctl(8)` documents
 which is the query to build on once its output shape is confirmed on a host that has a
 skip configured.
 
+## Reading a Self-Loop Report
+
+A self loop is one of ctrld's own plain-DNS queries arriving back at its listener. ctrld answers the returned copy at once with `REFUSED`, so the lookup fails fast instead of recursing, and logs a journal event:
+
+```
+DNS self loop: one of ctrld's own DNS queries came back to its listener from this host; likely causes: ...
+```
+
+### What the report proves
+
+The match is narrow: a query arrived from an address of this host with the same message ID, name and type as a query ctrld has in flight. That proves the copy came back. It does **not** prove which path sent it back. Paths that produce the same match:
+
+- pf redirected the query because the `group _ctrld` exemption did not match it.
+- A network extension, VPN or proxy took the query and re-sent it from its own socket. pf then sees that product's socket, not ctrld's group, and the intercept rules catch it as normal traffic.
+- A local resolver (for example another DNS proxy on this host) forwards queries back to ctrld.
+
+Do not read the event as "the pf exemption is broken" until the fields below rule out the other two.
+
+A second event, `DNS self loop suspected`, is logged at info when a query for a name ctrld is forwarding arrives from this host with a **different** message ID. It is served normally. Either a forwarder rewrote the ID, or an application asked the same name at the same time.
+
+### Fields
+
+| Field | What it shows |
+|---|---|
+| `count`, `total` | Returned copies since the previous report, and since start. Reports are rate-limited to one per `report_interval_ms` (5 minutes). |
+| `paths` | Which outbound path looped, with a count each: `legacy` or `os_resolver`. In the suspected event it is `suspected_id_mismatch`. |
+| `upstreams` | The upstream config (`upstream.N`) that sent the looped query, with a count each. No server address or query name is logged. |
+| `intercept_mode` | The intercept mode at report time. |
+| `self_queries_sent`, `self_queries_local_port_zero` | Plain-DNS exchanges ctrld tracked since start, and how many had a socket that reported local port 0 after connecting. On macOS a network extension that takes over the socket produces port 0, so a ratio near 1 points at an extension rather than pf. |
+| `pf_group_rule_status`, `pf_group_rule_gid` | Whether the blanket `pass out quick group _ctrld` rule is loaded in ctrld's anchor (`ok`, `rule_not_observed`, `ambiguous_rules`, `partial_or_malformed`, or a read failure), and the group number pf resolved it to. |
+| `pf_group_rule_packets` | pf's packet counter for that blanket rule. It counts **all** of ctrld's traffic the rule matched, every protocol and port, and most of it is DoH on port 443. It is not a count of port-53 queries, so a large value next to a self loop does not mean the rule matches "most but not all" queries. |
+| `process_egid`, `ctrld_group_lookup_status`, `ctrld_group_gids` | ctrld's effective GID and what the name `_ctrld` resolves to. More than one GID, or a GID other than `process_egid` or `pf_group_rule_gid`, means pf can match a different group than ctrld runs as. |
+| `system_extensions`, `network_extensions` | Activated system extensions, and the network ones alone. |
+| `ne_configurations`, `dns_proxies_enabled` | Network Extension configurations (including app-bundled and MDM-installed ones), and the enabled DNS proxies among them. ctrld installs none, so each belongs to another product. An enabled DNS proxy is the known trigger of a self loop, even when its app was removed. |
+| `vpn_services` | VPN services as `type:provider:status`. |
+| `kernel_extensions` | Loaded kernel extensions that are not Apple's. |
+| `pf_anchors` | pf anchors other than ctrld's. |
+
+Each list has a `*_status` field. A value other than `ok` means the list could not be read and an empty list proves nothing.
+
+The same host context is logged once at every intercept start as `DNS intercept: pf exemption context for ctrld's own traffic`, so a healthy start on the same host is the baseline to compare with.
+
+### What to collect next
+
+1. `ctrld log send`, or the journal, with the report and the start-time context line.
+2. If `dns_proxies_enabled`, `network_extensions` or `vpn_services` name another product: disable that product, or remove its leftover DNS proxy configuration, and check whether the self loops stop.
+3. If none do, and `self_queries_local_port_zero` stays near 0: `sudo pfctl -a com.controld.ctrld -vvsr` and `dscacheutil -q group -a name _ctrld`, to compare the loaded group number with the group ctrld runs as.
+4. `scutil --dns`, to see whether a local resolver on this host is configured to forward to ctrld's listener.
+
 ## Cleanup
 
 On shutdown (`stopDNSIntercept`):

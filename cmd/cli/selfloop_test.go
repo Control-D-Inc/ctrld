@@ -277,6 +277,19 @@ func runSelfLoopBurst(t *testing.T, resolverFor func(string) string) {
 			if e["host_context"] != "stub" {
 				t.Errorf("report lacks the host context: %v", e)
 			}
+			// Neither fixture involves pf: the loop is a resolver pointing back
+			// at the listener, or a relay re-sending from its own socket. The
+			// match cannot tell these apart from a pf redirect, so the message
+			// must name the possible causes and assert none of them.
+			msg := e["message"].(string)
+			if strings.Contains(msg, "not applying") {
+				t.Errorf("report asserts the intercept exemption failed: %q", msg)
+			}
+			for _, cause := range []string{"redirect", "network extension", "local resolver"} {
+				if !strings.Contains(msg, cause) {
+					t.Errorf("report does not name %q as a possible cause: %q", cause, msg)
+				}
+			}
 			if _, ok := e["self_queries_local_port_zero"]; !ok {
 				t.Errorf("report lacks the local port counters: %v", e)
 			}
