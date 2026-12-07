@@ -493,6 +493,9 @@ type osResolver struct {
 	// vpnSource reports the VPN adapter source for a server, if any. nil uses
 	// vpnDNSSourceFor.
 	vpnSource func(string) (net.IP, string)
+	// interfaceAddrs lists the host's interface addresses. nil uses
+	// net.InterfaceAddrs.
+	interfaceAddrs func() ([]net.Addr, error)
 	// unboundSources maps a server to the stored source whose bound sends got
 	// no usable result while a route-selected send was answered. That server
 	// is then queried route-selected until the stored source changes.
@@ -883,7 +886,8 @@ func (o *osResolver) resolve(ctx context.Context, msg *dns.Msg) (*dns.Msg, error
 				if vpnIP, iface := vpnSource(server); vpnIP != nil {
 					answer, err = exchangeFromVPNAdapter(ctx, msg.Copy(), server, vpnIP, iface, exchange)
 				} else {
-					answer, err = o.exchangeOSServer(ctx, msg, server, localIPForServer(server), routeSource, exchange)
+					localIP := o.onLinkSource(ctx, server, localIPForServer(server), routeSource)
+					answer, err = o.exchangeOSServer(ctx, msg, server, localIP, routeSource, exchange)
 				}
 				ch <- &osResolverResult{answer: answer, err: err, server: server, lan: isLan}
 			}(server)
@@ -977,6 +981,65 @@ func (o *osResolver) resolve(ctx context.Context, msg *dns.Msg) (*dns.Msg, error
 		return nonSuccessAnswer, nil
 	}
 	return nil, errors.Join(errs...)
+}
+
+// onLinkSource returns the source for an OS resolver query to server. It is
+// stored, except when the kernel's route to server leaves from a different
+// address whose interface prefix contains server: server is then on that
+// interface's link, and the route-selected address is returned.
+//
+// With a full-tunnel VPN the stored source is the tunnel address, while a LAN
+// resolver on the physical interface is reachable only from the physical
+// address. Sending from the tunnel first costs a no-reply timeout before the
+// route-selected retry (ctrld#771). An on-link route is the kernel's direct
+// path to server, so using its source does not change where the query goes.
+// Servers that are not on-link, including tunnel-only resolvers, keep the
+// stored source and its route-selected retry.
+func (o *osResolver) onLinkSource(ctx context.Context, server string, stored net.IP, routeSource func(string) net.IP) net.IP {
+	if stored == nil || routeSource == nil {
+		return stored
+	}
+	routed := routeSource(server)
+	if routed == nil || routed.Equal(stored) {
+		return stored
+	}
+	interfaceAddrs := o.interfaceAddrs
+	if interfaceAddrs == nil {
+		interfaceAddrs = net.InterfaceAddrs
+	}
+	if !serverOnLinkOf(server, routed, interfaceAddrs) {
+		return stored
+	}
+	Log(ctx, ProxyLogger.Load().Debug(), "OS resolver %s: on-link from %s; using it instead of stored source %s", server, routed, stored)
+	return routed
+}
+
+// serverOnLinkOf reports whether server's address is inside the prefix of the
+// interface address source.
+func serverOnLinkOf(server string, source net.IP, interfaceAddrs func() ([]net.Addr, error)) bool {
+	host, _, err := net.SplitHostPort(server)
+	if err != nil {
+		return false
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil || addr.Zone() != "" {
+		return false
+	}
+	ip := net.IP(addr.Unmap().AsSlice())
+	addrs, err := interfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		ipNet, ok := a.(*net.IPNet)
+		if !ok || !ipNet.IP.Equal(source) {
+			continue
+		}
+		if ipNet.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // exchangeOSServer sends one OS resolver query to server. Once a bound send to
