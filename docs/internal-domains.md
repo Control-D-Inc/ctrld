@@ -185,6 +185,12 @@ address of a split-horizon name. Uncapped, the host's resolver cache
 (mDNSResponder on macOS) would keep that answer after the VPN is back. A
 negative answer that the query ends with is capped the same way.
 
+The cap limits how long the host keeps a stand-in answer. The flush ends it
+early: when a down fallback-mode resolver answers again, ctrld purges its
+response cache and flushes the OS DNS cache, so apps ask again and get the
+organization resolver's answer (see "DNS routing changes flush the DNS
+caches" in [dns-intercept-mode.md](dns-intercept-mode.md)).
+
 The first NOERROR answer wins. NXDOMAIN triggers the fallback because the
 configured resolver may be reachable but not know a name that the local
 network's resolver does, for example on another subnet. REFUSED and NOTIMP

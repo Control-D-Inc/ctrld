@@ -3292,6 +3292,9 @@ func (p *prog) completeUpstreamRecovery(reason RecoveryReason, gen uint64, recov
 	*outcome = recoveryOutcomeCompleted
 	if interceptRecovery {
 		journal(mainLog.Load().Info()).Msg("DNS intercept recovery complete: disabling DHCP bypass, resuming normal flow")
+		// The bypass sent every name to the network's DNS; from now on the
+		// configured upstreams answer them again.
+		p.dnsRoutingChanged(dnsRoutingRecoveryCompleted)
 	}
 }
 

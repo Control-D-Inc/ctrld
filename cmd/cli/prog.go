@@ -123,6 +123,10 @@ type prog struct {
 	// networkBound decides whether a Network Bound profile is enforced on
 	// the current network.
 	networkBound networkBoundState
+	// dnsRoutingFlush flushes the DNS caches after a change of which server
+	// answers a name (dns_routing_flush.go), made once by dnsRoutingFlusherFor.
+	dnsRoutingFlush     *dnsRoutingFlusher
+	dnsRoutingFlushOnce sync.Once
 
 	cfg                       *ctrld.Config
 	localUpstreams            []string
@@ -1463,6 +1467,7 @@ func (p *prog) replaceUpstreamMonitor() {
 		p.um.retire()
 	}
 	p.um = newUpstreamMonitor(p.cfg)
+	p.um.onUp = p.upstreamMarkedUp
 }
 
 // upstreamMonitorNow reads the monitor of this run under the lock that a
@@ -1983,6 +1988,7 @@ func (p *prog) setDNS(systemNameservers []string) {
 				p.vpnDNS.Close()
 				p.vpnDNS = newVPNDNSManager(p.exemptVPNDNSServers)
 				p.vpnDNS.retryRefresh = p.retryVPNDNSRefresh(p.vpnDNS)
+				p.vpnDNS.onRoutesChanged = func() { p.dnsRoutingChanged(dnsRoutingVPNRoutes) }
 				p.vpnDNS.Refresh(true)
 				p.vpnDNSJournalMu.Unlock()
 			}
