@@ -40,21 +40,20 @@ func (r *flushRecorder) advance(d time.Duration) {
 	}
 }
 
-// useFlushRecorder installs a recorder for p: OS flushes are counted, a flush
+// useFlushRecorder installs a recorder for p: OS flushes are counted (the
+// real flush is never run), a flush
 // with no delay runs at once, and a delayed one waits for advance.
 func useFlushRecorder(t *testing.T, p *prog) *flushRecorder {
 	t.Helper()
 	r := &flushRecorder{now: time.Unix(1_800_000_000, 0)}
-	prev := dnsRoutingFlushOSCacheFn
-	dnsRoutingFlushOSCacheFn = func() {
+	osFlush := func() {
 		r.mu.Lock()
 		r.flushes++
 		r.mu.Unlock()
 	}
-	t.Cleanup(func() { dnsRoutingFlushOSCacheFn = prev })
 	p.dnsRoutingFlush = &dnsRoutingFlusher{
 		interval: dnsRoutingFlushInterval,
-		flush:    p.flushDNSCachesAfterRoutingChange,
+		flush:    func(reason string) { p.flushDNSCachesAfterRoutingChange(reason, osFlush) },
 		now: func() time.Time {
 			r.mu.Lock()
 			defer r.mu.Unlock()

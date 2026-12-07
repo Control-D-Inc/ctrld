@@ -83,5 +83,11 @@ func TestMain(m *testing.M) {
 	// turn it on.
 	networkChangeProbeFirstFn = func() bool { return false }
 
+	// A test that reaches a real VPN DNS refresh (setDNS on a macOS runner with
+	// a VPN) can change the routes and ask for a DNS routing flush. The real
+	// flush runs killall/dscacheutil or DnsFlushResolverCache on the runner.
+	// Tests of the flush install their own recorder (useFlushRecorder).
+	dnsRoutingFlushOSCacheFn = func() {}
+
 	os.Exit(m.Run())
 }

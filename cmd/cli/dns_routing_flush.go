@@ -103,9 +103,12 @@ func (p *prog) dnsRoutingFlusherFor() *dnsRoutingFlusher {
 		if p.dnsRoutingFlush != nil {
 			return
 		}
+		// The OS flush is read once here, so the flush goroutine does not
+		// read the package variable a test may be replacing.
+		osFlush := dnsRoutingFlushOSCacheFn
 		p.dnsRoutingFlush = &dnsRoutingFlusher{
 			interval: dnsRoutingFlushInterval,
-			flush:    p.flushDNSCachesAfterRoutingChange,
+			flush:    func(reason string) { p.flushDNSCachesAfterRoutingChange(reason, osFlush) },
 			now:      time.Now,
 			after:    func(d time.Duration, fn func()) { time.AfterFunc(d, fn) },
 		}
@@ -120,17 +123,23 @@ func (p *prog) dnsRoutingChanged(reason string) {
 }
 
 // flushDNSCachesAfterRoutingChange purges ctrld's response cache and flushes
-// the cache of the operating system's resolver. It does nothing once the
-// program is stopping.
-func (p *prog) flushDNSCachesAfterRoutingChange(reason string) {
+// the cache of the operating system's resolver with osFlush. It does nothing
+// once the program is stopping.
+func (p *prog) flushDNSCachesAfterRoutingChange(reason string, osFlush func()) {
 	if !p.beginNetworkActivity() {
 		return
 	}
 	defer p.netMonitorWG.Done()
-	if cache, _ := p.responseCache(); cache != nil {
+	// Only the cache is read, not p.cfg: the flush runs on its own goroutine,
+	// after the change that asked for it, and needs nothing else of the
+	// program's configuration.
+	p.mu.Lock()
+	cache := p.cache
+	p.mu.Unlock()
+	if cache != nil {
 		cache.Purge()
 	}
-	dnsRoutingFlushOSCacheFn()
+	osFlush()
 	journal(mainLog.Load().Info()).Str("reason", reason).
 		Msg("Flushed DNS caches after a DNS routing change")
 }
