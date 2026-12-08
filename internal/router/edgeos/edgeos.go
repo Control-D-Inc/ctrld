@@ -181,14 +181,44 @@ func ContentFilteringEnabled() bool {
 	return err == nil && !st.IsDir()
 }
 
+// dnsShieldServer is the dnsmasq server line that sends queries to the
+// dnscrypt-proxy of DNS Shield.
+var dnsShieldServer = []byte("server=127.0.0.1#5053")
+
+// UniFi OS 3.2.7 to 5 write dnsShieldServer to dns.conf in the folder that
+// ctrld also writes to. UniFi OS 6 writes it to main.conf, the config file
+// of the main dnsmasq, in dnsShieldConfDir. Tests replace both.
+var (
+	dnsShieldLegacyConf = func() string { return filepath.Join(dnsmasq.UbiosConfPath(), "dns.conf") }
+	dnsShieldConfDir    = "/run/dnsmasq.dns.conf.d"
+)
+
+// dnsShieldConfFiles returns the dnsmasq config files that can hold
+// dnsShieldServer.
+func dnsShieldConfFiles() []string {
+	more, _ := filepath.Glob(filepath.Join(dnsShieldConfDir, "*.conf"))
+	return append([]string{dnsShieldLegacyConf()}, more...)
+}
+
 // DnsShieldEnabled reports whether DNS Shield is enabled.
 // See: https://community.ui.com/releases/UniFi-OS-Dream-Machines-3-2-7/251dfc1e-f4dd-4264-a080-3be9d8b9e02b
+//
+// On UniFi OS 6 the main dnsmasq has all-servers set. With DNS Shield on,
+// it sends each query to dnscrypt-proxy and to ctrld, and the first answer
+// wins. Answers from dnscrypt-proxy do not apply the Control D profile.
 func DnsShieldEnabled() bool {
-	buf, err := os.ReadFile(filepath.Join(dnsmasq.UbiosConfPath(), "dns.conf"))
-	if err != nil {
-		return false
+	for _, name := range dnsShieldConfFiles() {
+		buf, err := os.ReadFile(name)
+		if err != nil {
+			continue
+		}
+		for _, line := range bytes.Split(buf, []byte("\n")) {
+			if bytes.Equal(bytes.TrimSpace(line), dnsShieldServer) {
+				return true
+			}
+		}
 	}
-	return bytes.Contains(buf, []byte("server=127.0.0.1#5053"))
+	return false
 }
 
 func LeaseFileDir() string {
