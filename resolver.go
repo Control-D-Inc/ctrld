@@ -760,6 +760,11 @@ func (o *osResolver) Resolve(ctx context.Context, msg *dns.Msg) (*dns.Msg, error
 	if isLanOnlyQuery(ctx) {
 		key += ":lan-only"
 	}
+	// Nor may a no-Control D query take an answer that a Control D
+	// nameserver may have given (#779).
+	if isNoControlDQuery(ctx) {
+		key += ":no-controld"
+	}
 
 	// Checking the cache first.
 	if val, ok := o.cache.Load(key); ok {

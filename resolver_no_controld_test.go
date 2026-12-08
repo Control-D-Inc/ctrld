@@ -84,7 +84,7 @@ func Test_osResolver_NoControlDQuerySkipsControlDNameservers(t *testing.T) {
 			servers = nil
 			mu.Unlock()
 			msg := new(dns.Msg)
-			msg.SetQuestion(dns.Fqdn("nb-"+time.Now().Format("150405.000000000")+".example.com"), dns.TypeA)
+			msg.SetQuestion("nb.example.com.", dns.TypeA)
 			if _, err := resolver.Resolve(tc.ctx(context.Background()), msg); err != nil {
 				t.Fatal(err)
 			}
