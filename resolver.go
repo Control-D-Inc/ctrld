@@ -833,7 +833,10 @@ func (o *osResolver) resolve(ctx context.Context, msg *dns.Msg) (*dns.Msg, error
 	// this is to prevent DoS for high frequency local requests
 	if ok && lan {
 		if index := slices.Index(publicServers, controldPublicDnsWithPort); index != -1 {
-			publicServers = slices.Delete(publicServers, index, index+1)
+			// publicServers shares its backing array with the stored list, and
+			// slices.Delete zeroes the freed element. Delete from a copy, or
+			// the stored list becomes [""] and every later query fails (#790).
+			publicServers = slices.Delete(slices.Clone(publicServers), index, index+1)
 			numServers--
 		}
 	}
