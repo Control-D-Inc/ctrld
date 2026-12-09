@@ -1504,8 +1504,18 @@ func Test_osResolver_LanQueryKeepsStoredPublicNameservers(t *testing.T) {
 			if _, err := resolver.Resolve(context.Background(), public); err != nil {
 				t.Fatalf("ordinary query after a LAN query: %v", err)
 			}
-			if got := sent(); !slices.Equal(got, slices.Sorted(slices.Values(want))) {
-				t.Fatalf("ordinary query sent to %q, want %q", got, want)
+			// resolve returns the first public answer and cancels the rest, so
+			// a server whose exchange had not started yet is never asked. Only
+			// require that every server asked is a stored one; an empty address
+			// is the #790 symptom.
+			got := sent()
+			if len(got) == 0 {
+				t.Fatalf("ordinary query sent to no nameserver, want a subset of %q", want)
+			}
+			for _, server := range got {
+				if !slices.Contains(want, server) {
+					t.Fatalf("ordinary query sent to %q, want a subset of %q", got, want)
+				}
 			}
 		})
 	}
