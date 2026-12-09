@@ -3,7 +3,10 @@ package cli
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -55,4 +58,66 @@ func TestProcessCDFlagsDisregardsCustomConfigWithUnusableListenerKey(t *testing.
 	require.Equal(t, []string{"0"}, slices.Sorted(maps.Keys(cfg.Listener)))
 	require.NotContains(t, cfg.Network, "7")
 	require.Empty(t, cfg.Service.LogLevel)
+}
+
+// A lease file path that is a directory is still rejected, and the error says
+// why instead of an empty message.
+func TestFieldErrorMsgLeaseFileDir(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &ctrld.Config{Service: ctrld.ServiceConfig{DHCPLeaseFile: dir, DHCPLeaseFileFormat: "dnsmasq"}}
+
+	err := ctrld.ValidateConfig(validator.New(), cfg)
+
+	var errs validator.ValidationErrors
+	require.ErrorAs(t, err, &errs)
+	for _, fe := range errs {
+		if fe.Tag() == "leasefile" {
+			require.Equal(t, "must be a file, not a directory, on a path ctrld can access: "+dir, fieldErrorMsg(fe))
+			return
+		}
+	}
+	t.Fatalf("no leasefile error in %v", err)
+}
+
+// A configured lease file that is missing at start passes validation.
+func TestValidateConfigAllowsMissingLeaseFile(t *testing.T) {
+	cfg := &ctrld.Config{Service: ctrld.ServiceConfig{
+		DHCPLeaseFile:       filepath.Join(t.TempDir(), "dnsmasq.leases"),
+		DHCPLeaseFileFormat: "dnsmasq",
+	}}
+
+	err := ctrld.ValidateConfig(validator.New(), cfg)
+
+	var errs validator.ValidationErrors
+	if errors.As(err, &errs) {
+		for _, fe := range errs {
+			require.NotContains(t, fe.Namespace(), "DHCPLeaseFile", "missing lease file rejected: %v", err)
+		}
+	}
+}
+
+// The missing-file warning appears only when DHCP discovery will read the file.
+func TestLeaseFileNotCreatedYet(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "dnsmasq.leases")
+	existing := filepath.Join(dir, "existing.leases")
+	require.NoError(t, os.WriteFile(existing, nil, 0o600))
+	off, on := false, true
+
+	tests := []struct {
+		name string
+		svc  ctrld.ServiceConfig
+		want bool
+	}{
+		{"no lease file configured", ctrld.ServiceConfig{}, false},
+		{"missing, discovery default", ctrld.ServiceConfig{DHCPLeaseFile: missing}, true},
+		{"missing, discovery on", ctrld.ServiceConfig{DHCPLeaseFile: missing, DiscoverDHCP: &on}, true},
+		{"missing, discovery off", ctrld.ServiceConfig{DHCPLeaseFile: missing, DiscoverDHCP: &off}, false},
+		{"exists, discovery on", ctrld.ServiceConfig{DHCPLeaseFile: existing, DiscoverDHCP: &on}, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, leaseFileNotCreatedYet(tc.svc))
+		})
+	}
 }

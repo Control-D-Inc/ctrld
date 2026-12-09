@@ -3,6 +3,8 @@ package ctrld_test
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -128,7 +130,9 @@ func TestConfigValidation(t *testing.T) {
 		{"invalid rules", configWithInvalidRules(t), true},
 		{"invalid dns rcodes", configWithInvalidRcodes(t), true},
 		{"invalid max concurrent requests", configWithInvalidMaxConcurrentRequests(t), true},
-		{"non-existed lease file", configWithNonExistedLeaseFile(t), true},
+		{"lease file that does not exist yet", configWithNonExistedLeaseFile(t), false},
+		{"lease file path that is a directory", configWithLeaseFileDir(t), true},
+		{"lease file path that cannot be checked", configWithUncheckableLeaseFile(t), runtime.GOOS != "windows"},
 		{"lease file format required if lease file exist", configWithExistedLeaseFile(t), true},
 		{"invalid lease file format", configWithInvalidLeaseFileFormat(t), true},
 		{"invalid doh/doh3 endpoint", configWithInvalidDoHEndpoint(t), true},
@@ -392,9 +396,31 @@ func configWithInvalidMaxConcurrentRequests(t *testing.T) *ctrld.Config {
 	return cfg
 }
 
+// dnsmasq creates the lease file only after its first lease, so the file can
+// be missing at boot. A missing file must not stop ctrld from starting.
 func configWithNonExistedLeaseFile(t *testing.T) *ctrld.Config {
 	cfg := defaultConfig(t)
-	cfg.Service.DHCPLeaseFile = "non-existed"
+	cfg.Service.DHCPLeaseFile = filepath.Join(t.TempDir(), "dnsmasq.leases")
+	cfg.Service.DHCPLeaseFileFormat = "dnsmasq"
+	return cfg
+}
+
+func configWithLeaseFileDir(t *testing.T) *ctrld.Config {
+	cfg := defaultConfig(t)
+	cfg.Service.DHCPLeaseFile = t.TempDir()
+	cfg.Service.DHCPLeaseFileFormat = "dnsmasq"
+	return cfg
+}
+
+// A path below a regular file fails with ENOTDIR, not "does not exist".
+// Windows returns ERROR_PATH_NOT_FOUND for it, which Go maps to
+// fs.ErrNotExist, so there it is accepted like any missing file.
+func configWithUncheckableLeaseFile(t *testing.T) *ctrld.Config {
+	cfg := defaultConfig(t)
+	parent := filepath.Join(t.TempDir(), "not-a-dir")
+	require.NoError(t, os.WriteFile(parent, nil, 0o600))
+	cfg.Service.DHCPLeaseFile = filepath.Join(parent, "dnsmasq.leases")
+	cfg.Service.DHCPLeaseFileFormat = "dnsmasq"
 	return cfg
 }
 

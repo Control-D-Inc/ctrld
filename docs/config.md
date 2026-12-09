@@ -372,6 +372,8 @@ The default value is 120 seconds, lower this value to make the discovery process
 ### dhcp_lease_file_path
 Relative or absolute path to a custom DHCP leases file location. 
 
+The file does not need to exist when ctrld starts. If DHCP discovery is on, ctrld logs a warning and reads the file once the DHCP server creates it. A path that is a directory, or that ctrld cannot access, is rejected.
+
 - Type: string
 - Required: no
 - Default: ""

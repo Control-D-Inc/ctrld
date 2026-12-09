@@ -1579,6 +1579,9 @@ func (p *prog) setupClientInfoDiscover(selfIP string) {
 	p.ciTable = clientinfo.NewTable(&cfg, selfIP, cdUID, p.ptrNameservers)
 	if leaseFile := p.cfg.Service.DHCPLeaseFile; leaseFile != "" {
 		mainLog.Load().Debug().Msgf("watching custom lease file: %s", leaseFile)
+		if leaseFileNotCreatedYet(p.cfg.Service) {
+			mainLog.Load().Warn().Str("file", leaseFile).Msg("DHCP lease file does not exist yet; client names from it appear once it is created")
+		}
 		format := ctrld.LeaseFileFormat(p.cfg.Service.DHCPLeaseFileFormat)
 		p.ciTable.AddLeaseFile(leaseFile, format)
 	}
@@ -1588,6 +1591,17 @@ func (p *prog) setupClientInfoDiscover(selfIP string) {
 			p.ciTable.AddLeaseFile(leaseFile, ctrld.Dnsmasq)
 		}
 	}
+}
+
+// leaseFileNotCreatedYet reports whether the configured lease file is missing
+// while DHCP discovery is on. With discover_dhcp = false the file is never
+// read, so a missing file needs no warning.
+func leaseFileNotCreatedYet(svc ctrld.ServiceConfig) bool {
+	if svc.DHCPLeaseFile == "" || (svc.DiscoverDHCP != nil && !*svc.DiscoverDHCP) {
+		return false
+	}
+	_, err := os.Stat(svc.DHCPLeaseFile)
+	return errors.Is(err, os.ErrNotExist)
 }
 
 // runClientInfoDiscover runs the client info discover.

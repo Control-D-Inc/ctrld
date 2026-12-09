@@ -267,7 +267,7 @@ type ServiceConfig struct {
 	CacheServeStale         bool           `mapstructure:"cache_serve_stale" toml:"cache_serve_stale,omitempty"`
 	CacheFlushDomains       []string       `mapstructure:"cache_flush_domains" toml:"cache_flush_domains" validate:"max=256"`
 	MaxConcurrentRequests   *int           `mapstructure:"max_concurrent_requests" toml:"max_concurrent_requests,omitempty" validate:"omitempty,gte=0"`
-	DHCPLeaseFile           string         `mapstructure:"dhcp_lease_file_path" toml:"dhcp_lease_file_path" validate:"omitempty,file"`
+	DHCPLeaseFile           string         `mapstructure:"dhcp_lease_file_path" toml:"dhcp_lease_file_path" validate:"omitempty,leasefile"`
 	DHCPLeaseFileFormat     string         `mapstructure:"dhcp_lease_file_format" toml:"dhcp_lease_file_format" validate:"required_unless=DHCPLeaseFile '',omitempty,oneof=dnsmasq isc-dhcp kea-dhcp4"`
 	DiscoverMDNS            *bool          `mapstructure:"discover_mdns" toml:"discover_mdns,omitempty"`
 	DiscoverARP             *bool          `mapstructure:"discover_arp" toml:"discover_arp,omitempty"`
@@ -1350,6 +1350,7 @@ func ValidateConfig(validate *validator.Validate, cfg *Config) error {
 	_ = validate.RegisterValidation("ipstack", validateIpStack)
 	_ = validate.RegisterValidation("iporempty", validateIpOrEmpty)
 	_ = validate.RegisterValidation("listenerkey", validateListenerKey)
+	_ = validate.RegisterValidation("leasefile", validateLeaseFile)
 	validate.RegisterStructValidation(upstreamConfigStructLevelValidation, UpstreamConfig{})
 	return validate.Struct(cfg)
 }
@@ -1365,6 +1366,23 @@ func validateIpStack(fl validator.FieldLevel) bool {
 	default:
 		return false
 	}
+}
+
+// validateLeaseFile accepts a lease file path that does not exist yet.
+//
+// The lease file only names clients. dnsmasq creates it after it hands out
+// the first lease, so it can be missing at boot, or after the DHCP server
+// failed, and refusing to start on it took down all DNS on the router. Client
+// discovery reads the file once it appears. A path that exists must not be a
+// directory, and a path that cannot be checked (for example EACCES, or ENOTDIR
+// on Unix) is still rejected. Windows reports a path below a regular file as
+// not found, so there it is accepted like any missing file.
+func validateLeaseFile(fl validator.FieldLevel) bool {
+	fi, err := os.Stat(fl.Field().String())
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	return !fi.IsDir()
 }
 
 func validateListenerKey(fl validator.FieldLevel) bool {
