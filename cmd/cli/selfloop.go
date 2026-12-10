@@ -171,5 +171,11 @@ func (p *prog) reportSelfLoop(rep selfLoopReport, confirmed bool) {
 		e.Msg("DNS self loop suspected: a query for a name ctrld is forwarding arrived from this host with a different message ID")
 		return
 	}
-	e.Msg("DNS self loop: ctrld's own DNS query returned to its listener; the intercept exemption for ctrld's traffic is not applying")
+	// The match proves only that a copy of one of ctrld's in-flight queries
+	// reached the listener from this host. It cannot tell which path sent it
+	// back, so the message names the likely causes and asserts none of them.
+	e.Msg("DNS self loop: one of ctrld's own DNS queries came back to its listener from this host; " +
+		"likely causes: the OS redirect caught it despite the exemption for ctrld's traffic, " +
+		"a network extension, VPN or proxy sent it on from its own socket, " +
+		"or a local resolver forwards back to ctrld")
 }

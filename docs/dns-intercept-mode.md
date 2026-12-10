@@ -552,6 +552,55 @@ exemption).
 | Windscribe | None (different flow) | ✅ All traffic | N/A |
 | Hard intercept | None | ✅ All traffic | ❌ Not forwarded |
 
+### 10. DNS Routing Changes Flush the DNS Caches
+
+When ctrld changes which server answers a name, an answer handed out before
+the change can still be held by a cache in front of ctrld. That cache is
+mDNSResponder on macOS, the DNS Client on Windows, and ctrld's own response
+cache when `cache_enable` is on. Apps keep that answer, often a negative one,
+for its TTL, even though ctrld now answers every lookup that reaches it
+correctly. `dig` works and apps don't. Without ctrld, macOS empties its cache
+whenever its own DNS settings change, so the same event costs nothing.
+
+Each field report had a different window in which ctrld gave such an answer:
+
+- an Internal Domain resolver still marked down after the VPN came back
+  (#708, #739, #786);
+- a VPN that publishes its DNS settings a few seconds after its tunnel
+  (Tailscale, #787);
+- the recovery bypass while the upstreams were unreachable (#487).
+
+Closing each window does not close the next one, so ctrld flushes on the
+change itself. On each of these events it purges its response cache and
+flushes the OS DNS cache (`killall -HUP mDNSResponder` and
+`dscacheutil -flushcache` on macOS, `DnsFlushResolverCache` on Windows), the
+same flush that a Network Bound state change runs:
+
+| Event | Reason logged |
+|---|---|
+| A VPN DNS refresh changes the routes (domain to servers) or the domainless VPN DNS servers. Full and route-only refreshes, Tailscale routes included. | `vpn_dns_routes` |
+| A fallback-mode Internal Domain resolver that was down is marked up (an answer, a background re-check, or the reset on a new network or a wake). | `internal_domain_up` |
+| An Intercept-mode recovery completes and the recovery bypass ends. | `recovery_completed` |
+
+Journal line: `Flushed DNS caches after a DNS routing change` with `reason`.
+
+A flush makes every app ask once more, so it is kept narrow:
+
+- **Only on a real change.** A refresh that finds the same routes and servers
+  does not flush; that is most refreshes (a VPN can refresh every few
+  seconds). Servers listed in another order count as the same.
+- **At most once every 5 seconds.** The first change flushes at once. Changes
+  within the next 5 seconds get one flush at the end of that window, so the
+  final routing is always flushed and a flapping VPN costs one flush per 5
+  seconds.
+- **Not on a reload**, which closes outages without changing routing, and not
+  when an ordinary upstream answers again (its recovery completion flushes).
+
+The flush does not stop ctrld from giving a stand-in answer in the window; the
+fixes for each window still apply (#708, #739, #778, #786) and keep it short.
+It bounds the damage of a window nobody has found yet: the wrong answer lasts
+until the change ctrld is waiting for, not for its TTL.
+
 ### Nuclear Option (Future)
 
 If anchor ordering + interface rules prove insufficient, an alternative approach is available: inject DNS intercept rules directly into the **main pf ruleset** (not inside an anchor). Main ruleset rules are evaluated before ALL anchors, making them impossible for another app to override without explicitly removing them. This is more invasive and not currently implemented, but documented here as a known escalation path.

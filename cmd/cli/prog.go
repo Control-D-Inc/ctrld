@@ -123,6 +123,10 @@ type prog struct {
 	// networkBound decides whether a Network Bound profile is enforced on
 	// the current network.
 	networkBound networkBoundState
+	// dnsRoutingFlush flushes the DNS caches after a change of which server
+	// answers a name (dns_routing_flush.go), made once by dnsRoutingFlusherFor.
+	dnsRoutingFlush     *dnsRoutingFlusher
+	dnsRoutingFlushOnce sync.Once
 
 	cfg                       *ctrld.Config
 	localUpstreams            []string
@@ -1463,6 +1467,7 @@ func (p *prog) replaceUpstreamMonitor() {
 		p.um.retire()
 	}
 	p.um = newUpstreamMonitor(p.cfg)
+	p.um.onUp = p.upstreamMarkedUp
 }
 
 // upstreamMonitorNow reads the monitor of this run under the lock that a
@@ -1574,6 +1579,9 @@ func (p *prog) setupClientInfoDiscover(selfIP string) {
 	p.ciTable = clientinfo.NewTable(&cfg, selfIP, cdUID, p.ptrNameservers)
 	if leaseFile := p.cfg.Service.DHCPLeaseFile; leaseFile != "" {
 		mainLog.Load().Debug().Msgf("watching custom lease file: %s", leaseFile)
+		if leaseFileNotCreatedYet(p.cfg.Service) {
+			mainLog.Load().Warn().Str("file", leaseFile).Msg("DHCP lease file does not exist yet; client names from it appear once it is created")
+		}
 		format := ctrld.LeaseFileFormat(p.cfg.Service.DHCPLeaseFileFormat)
 		p.ciTable.AddLeaseFile(leaseFile, format)
 	}
@@ -1583,6 +1591,17 @@ func (p *prog) setupClientInfoDiscover(selfIP string) {
 			p.ciTable.AddLeaseFile(leaseFile, ctrld.Dnsmasq)
 		}
 	}
+}
+
+// leaseFileNotCreatedYet reports whether the configured lease file is missing
+// while DHCP discovery is on. With discover_dhcp = false the file is never
+// read, so a missing file needs no warning.
+func leaseFileNotCreatedYet(svc ctrld.ServiceConfig) bool {
+	if svc.DHCPLeaseFile == "" || (svc.DiscoverDHCP != nil && !*svc.DiscoverDHCP) {
+		return false
+	}
+	_, err := os.Stat(svc.DHCPLeaseFile)
+	return errors.Is(err, os.ErrNotExist)
 }
 
 // runClientInfoDiscover runs the client info discover.
@@ -1983,6 +2002,7 @@ func (p *prog) setDNS(systemNameservers []string) {
 				p.vpnDNS.Close()
 				p.vpnDNS = newVPNDNSManager(p.exemptVPNDNSServers)
 				p.vpnDNS.retryRefresh = p.retryVPNDNSRefresh(p.vpnDNS)
+				p.vpnDNS.onRoutesChanged = func() { p.dnsRoutingChanged(dnsRoutingVPNRoutes) }
 				p.vpnDNS.Refresh(true)
 				p.vpnDNSJournalMu.Unlock()
 			}

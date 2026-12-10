@@ -585,41 +585,51 @@ func betterInternalDomainNegative(current, candidate *dns.Msg) *dns.Msg {
 	return current
 }
 
-// internalDomainNegativeTTL is the longest time, in seconds, that a negative
-// answer to a fallback-mode Internal Domain query tells the client to keep it.
-const internalDomainNegativeTTL uint32 = 5
+// internalDomainNetworkTTL is the longest time, in seconds, that an answer from
+// the network fallback of a fallback-mode Internal Domain tells the client to
+// keep it.
+const internalDomainNetworkTTL uint32 = 5
 
-// capInternalDomainNegativeTTL limits how long a client may cache a negative
-// answer that a fallback-mode Internal Domain query ends with.
+// capInternalDomainNetworkTTL limits how long a client may cache an answer that
+// a fallback-mode Internal Domain query got from the network fallback, or a
+// negative answer it ends with. Every rcode is capped: NXDOMAIN, an empty
+// NOERROR, and an address.
 //
-// That answer usually comes from the network's own DNS, which does not know a
-// VPN-only name, while the organization resolver could not be reached: the VPN
-// is off, still connecting, or the resolver was briefly down. The network's
-// NXDOMAIN carries its own negative lifetime, often an hour from the root
-// zone's SOA, and the host's resolver cache (mDNSResponder on macOS) keeps the
-// name broken for that long, after the organization resolver is reachable
-// again and long after ctrld would answer it. A short lifetime makes the host
-// ask again within seconds.
+// That answer stands in for the organization resolver while it could not be
+// reached: the VPN is off, still connecting, or the resolver was briefly down.
+// It carries the lifetime of the network's DNS, not the organization's, and the
+// host's resolver cache (mDNSResponder on macOS) keeps it for that long, after
+// the organization resolver is reachable again and long after ctrld would
+// answer the name. A short lifetime makes the host ask again within seconds.
+//
+//   - NXDOMAIN from a home router forwarding to public DNS carries the root
+//     zone's SOA, an hour (#739).
+//   - A name below a public zone (vpn-only.corp.example.com under a public
+//     corp.example.com) gets an empty NOERROR from public DNS, with the public
+//     zone's SOA. That is a negative answer too (RFC 2308 NODATA) and was
+//     cached for the zone's lifetime, 15 minutes in the field report.
+//   - A split-horizon name gets the public address from public DNS, cached for
+//     the public record's TTL, after the VPN would have given the private one.
 //
 // The negative lifetime of an answer is the smaller of the SOA record's TTL and
-// its MINIMUM field (RFC 2308 section 5), so both are capped, along with any
-// record TTL in the answer section. A positive answer is never changed, and a
-// negative answer without an SOA record is not cached by RFC 2308 resolvers.
-func capInternalDomainNegativeTTL(m *dns.Msg) {
+// its MINIMUM field (RFC 2308 section 5), so both are capped, along with every
+// record TTL in the answer and authority sections. Only answers values above
+// the cap change. An answer from the configured resolvers is never changed.
+func capInternalDomainNetworkTTL(m *dns.Msg) {
 	if m == nil {
 		return
 	}
 	for _, rr := range m.Answer {
-		if rr.Header().Ttl > internalDomainNegativeTTL {
-			rr.Header().Ttl = internalDomainNegativeTTL
+		if rr.Header().Ttl > internalDomainNetworkTTL {
+			rr.Header().Ttl = internalDomainNetworkTTL
 		}
 	}
 	for _, rr := range m.Ns {
-		if rr.Header().Ttl > internalDomainNegativeTTL {
-			rr.Header().Ttl = internalDomainNegativeTTL
+		if rr.Header().Ttl > internalDomainNetworkTTL {
+			rr.Header().Ttl = internalDomainNetworkTTL
 		}
-		if soa, ok := rr.(*dns.SOA); ok && soa.Minttl > internalDomainNegativeTTL {
-			soa.Minttl = internalDomainNegativeTTL
+		if soa, ok := rr.(*dns.SOA); ok && soa.Minttl > internalDomainNetworkTTL {
+			soa.Minttl = internalDomainNetworkTTL
 		}
 	}
 }
@@ -728,25 +738,41 @@ func (p *prog) resolveInternalDomainOnNetwork(ctx context.Context, msg *dns.Msg)
 	return nil, negative
 }
 
+// Reasons that resetDownInternalDomainFallbackUpstreams reports. Each names
+// the event after which a resolver that went down may be reachable again.
+const (
+	internalDomainResetVPNSettle = "vpn_settle"
+	internalDomainResetInterface = "interface_gained"
+	internalDomainResetWake      = "host_woke"
+)
+
 // resetDownInternalDomainFallbackUpstreams marks every down fallback-mode
 // Internal Domain resolver up again, and returns how many it changed.
 //
 // proxy() skips a down fallback-mode resolver and goes straight to the network
 // fallback, so an endpoint away from the organization network does not wait on
-// it. That shortcut is right while the endpoint stays off the network, but a
-// resolver that is reachable only through a VPN goes down every time the VPN is
-// off, and nothing marks it up again when the VPN comes back: only an answer to
-// a background re-check does, and that runs at most every
+// it. That shortcut is right only while the endpoint stays on the network where
+// the resolver went down. "Down" records no network: a resolver that is
+// reachable only through a VPN goes down every time the VPN is off, or on a
+// VPN profile that does not route to it, and it stays down after the endpoint
+// moves to a network that does reach it. Only an answer to a background
+// re-check marks it up otherwise, and that runs at most every
 // internalDomainProbeInterval and only after a lookup has already skipped it.
-// The first lookups after the VPN connects then get the network's answer,
-// usually NXDOMAIN for a VPN-only name, and the host caches it.
+// The first lookups after the move then get the network's answer.
 //
-// The caller runs this once the VPN has settled. A resolver that is still
-// unreachable costs the next lookup one timeout before the monitor marks it
-// down again, the same cost the first lookup paid when it went down.
-// Explicit-only resolvers are never skipped, so they are left alone, as is
-// every other upstream.
-func (p *prog) resetDownInternalDomainFallbackUpstreams() int {
+// So the down marks end whenever the endpoint gains a way to reach a resolver
+// it did not have: an interface added, brought up or given an address (a VPN
+// tunnel connecting, a Wi-Fi join), a wake from sleep, and once a VPN has
+// settled. The first two run before the first lookup on the new network; the
+// settle alone ran 8 s after the tunnel appeared in the field report (#708,
+// and the report that followed it).
+//
+// A resolver that is still unreachable costs the next lookup one timeout
+// before the monitor marks it down again, the same cost the first lookup paid
+// when it went down; the off-network shortcut applies after that. Explicit-only
+// resolvers are never skipped, so they are left alone, as is every other
+// upstream.
+func (p *prog) resetDownInternalDomainFallbackUpstreams(reason string) int {
 	um, upstreams := p.upstreamMonitorNow(), p.upstreamConfigs()
 	if um == nil {
 		return 0
@@ -764,10 +790,31 @@ func (p *prog) resetDownInternalDomainFallbackUpstreams() int {
 		reset++
 	}
 	if reset > 0 {
-		journal(mainLog.Load().Info()).Int("resolvers", reset).
-			Msg("Internal Domain resolvers marked up after the VPN settled")
+		journal(mainLog.Load().Info()).Int("resolvers", reset).Str("reason", reason).
+			Msg("Internal Domain resolvers marked up after a network change")
 	}
 	return reset
+}
+
+// networkGainedReach reports whether a network change can have made a resolver
+// reachable that was not: an interface was added, came up, or got an address,
+// and it now has a routable address. A removal, a link going down or an
+// address going away cannot. Neither can AirDrop or a container adapter, which
+// change every few seconds on their own, nor an interface that has only a
+// link-local address, as the idle system tunnels of macOS do.
+func networkGainedReach(changes []interfaceChange) bool {
+	for _, change := range changes {
+		if noiseClass(change.Class) || change.Class == "loopback" {
+			continue
+		}
+		switch change.Action {
+		case "added", "up", "ip_added":
+			if carriesHostTraffic(change.IPsAfter, nil, nil) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // internalDomainProbeInterval is how often, at most, a down fallback-mode

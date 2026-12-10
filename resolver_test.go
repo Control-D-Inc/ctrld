@@ -1441,6 +1441,86 @@ func Test_osResolver_LanOnlyQueryWithoutLanNameserverSendsNothing(t *testing.T) 
 	}
 }
 
+// A LAN-marked query is not sent to Control D's public resolver, but it must
+// not change the stored public list either. Before #790, slices.Delete zeroed
+// the shared element, so the stored list became [""] and every later query
+// failed with "dial udp: missing address" until restart.
+func Test_osResolver_LanQueryKeepsStoredPublicNameservers(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		servers []string
+		// lanSentTo is where the LAN-marked query goes. None means it fails
+		// without being sent.
+		lanSentTo []string
+	}{
+		{"Control D fallback only", []string{controldPublicDnsWithPort}, nil},
+		{"Control D and another public", []string{"192.0.2.53:53", controldPublicDnsWithPort}, []string{"192.0.2.53:53"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resolver := newResolverWithNameserver(tc.servers)
+			want := slices.Clone(*resolver.publicServers.Load())
+
+			var mu sync.Mutex
+			var asked []string
+			resolver.exchangeDNS = func(_ context.Context, msg *dns.Msg, server string, _ net.IP) (*dns.Msg, time.Duration, error) {
+				mu.Lock()
+				asked = append(asked, server)
+				mu.Unlock()
+				answer := new(dns.Msg)
+				answer.SetReply(msg)
+				answer.Answer = append(answer.Answer, &dns.A{
+					Hdr: dns.RR_Header{Name: msg.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+					A:   net.ParseIP("192.0.2.1"),
+				})
+				return answer, time.Millisecond, nil
+			}
+			sent := func() []string {
+				mu.Lock()
+				defer mu.Unlock()
+				got := slices.Sorted(slices.Values(asked))
+				asked = nil
+				return got
+			}
+
+			lan := new(dns.Msg)
+			lan.SetQuestion("ctrld377probe.lan.", dns.TypeA)
+			_, err := resolver.Resolve(LanQueryCtx(context.Background()), lan)
+			if tc.lanSentTo == nil && err == nil {
+				t.Fatal("LAN query with only the Control D fallback returned an answer")
+			}
+			if tc.lanSentTo != nil && err != nil {
+				t.Fatalf("LAN query: %v", err)
+			}
+			if got := sent(); !slices.Equal(got, tc.lanSentTo) {
+				t.Fatalf("LAN query sent to %q, want %q", got, tc.lanSentTo)
+			}
+
+			if got := *resolver.publicServers.Load(); !slices.Equal(got, want) {
+				t.Fatalf("stored public nameservers = %q after a LAN query, want %q", got, want)
+			}
+
+			public := new(dns.Msg)
+			public.SetQuestion("captive.apple.com.", dns.TypeA)
+			if _, err := resolver.Resolve(context.Background(), public); err != nil {
+				t.Fatalf("ordinary query after a LAN query: %v", err)
+			}
+			// resolve returns the first public answer and cancels the rest, so
+			// a server whose exchange had not started yet is never asked. Only
+			// require that every server asked is a stored one; an empty address
+			// is the #790 symptom.
+			got := sent()
+			if len(got) == 0 {
+				t.Fatalf("ordinary query sent to no nameserver, want a subset of %q", want)
+			}
+			for _, server := range got {
+				if !slices.Contains(want, server) {
+					t.Fatalf("ordinary query sent to %q, want a subset of %q", got, want)
+				}
+			}
+		})
+	}
+}
+
 // The hot cache is keyed separately for LAN-only queries: an answer an
 // ordinary query got from a public nameserver must not serve a LAN-only one.
 func Test_osResolver_LanOnlyQueryDoesNotShareOrdinaryHotCache(t *testing.T) {

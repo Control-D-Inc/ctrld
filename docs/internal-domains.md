@@ -155,21 +155,41 @@ seconds, with the query that was skipped. Once it answers it is used again.
 `resolvers_only` mode never skips: with no fallback to go to, skipping would
 only turn the resolver's answer into SERVFAIL.
 
-On macOS in Intercept mode, a VPN that finishes connecting (pf stabilization,
-then the post-settle VPN DNS refresh) marks every down fallback-mode resolver
-up again. A resolver that is reachable only through the VPN goes down each time
-the VPN is off. Without this, the first lookups after the VPN came back would
-skip it and get the network's answer, usually NXDOMAIN for a VPN-only name,
-which the host then caches. A resolver that is still unreachable costs the next
+"Down" does not record which network the resolver went down on, so the
+down marks end whenever the endpoint gains a way to reach a resolver it did not
+have, and the next lookup asks the resolver again:
+
+- an interface is added, comes up, or gets an address, and it has a routable
+  address: a VPN tunnel connecting, a Wi-Fi join, a cable plugged in (AirDrop,
+  container adapters and link-local-only tunnels do not count);
+- the host wakes from sleep;
+- on macOS in Intercept mode, a VPN finishes connecting (pf stabilization, then
+  the post-settle VPN DNS refresh).
+
+A resolver that is reachable only through a VPN goes down each time the VPN is
+off, or while a VPN profile that does not route to it is connected. Without
+these resets, the first lookups after the VPN came back would skip it and get
+the network's answer, which the host then caches. The first two run on the
+event itself, before the first lookup on the new network; the VPN settle runs
+several seconds later. A resolver that is still unreachable costs the next
 lookup one timeout before the monitor marks it down again.
 
-When no resolver resolves the name, the query ends with the best negative
-answer the configured and network resolvers gave. Its negative-cache lifetime
-(the SOA record's TTL and MINIMUM) is capped at 5 seconds. That answer usually
-comes from the network's own DNS while the organization resolver is out of
-reach, for example with the VPN off, and it carries that network's lifetime,
-often an hour. Uncapped, the host's resolver cache (mDNSResponder on macOS)
-would keep the name broken for that long after the VPN is back.
+Every answer the network fallback serves, positive or negative, stands in for
+the organization resolver only while it is out of reach, so its lifetime is
+capped at 5 seconds (record TTLs, and the SOA record's TTL and MINIMUM), and
+ctrld does not keep it in its own response cache. That answer comes from the
+network's own DNS and carries that network's lifetime: an NXDOMAIN with the
+root zone's SOA (an hour), an empty NOERROR for a name below the
+organization's public zone (that zone's SOA, often 15 minutes), or the public
+address of a split-horizon name. Uncapped, the host's resolver cache
+(mDNSResponder on macOS) would keep that answer after the VPN is back. A
+negative answer that the query ends with is capped the same way.
+
+The cap limits how long the host keeps a stand-in answer. The flush ends it
+early: when a down fallback-mode resolver answers again, ctrld purges its
+response cache and flushes the OS DNS cache, so apps ask again and get the
+organization resolver's answer (see "DNS routing changes flush the DNS
+caches" in [dns-intercept-mode.md](dns-intercept-mode.md)).
 
 The first NOERROR answer wins. NXDOMAIN triggers the fallback because the
 configured resolver may be reachable but not know a name that the local
@@ -177,7 +197,9 @@ network's resolver does, for example on another subnet. REFUSED and NOTIMP
 trigger it because they mean the resolver will not serve this endpoint, which
 is how an organization resolver with an access list answers an endpoint off
 the organization network. An empty NOERROR (the name exists but has no record
-of the requested type) is final, and so is any other rcode.
+of the requested type) is final, and so is any other rcode. A final answer
+from a configured resolver keeps its TTL; one from the network fallback is
+capped as described above.
 
 The OS step never sends the name to public DNS. It is a LAN-only query: a
 public nameserver in the OS pool is not asked at all, whether DHCP supplied it

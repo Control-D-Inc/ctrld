@@ -56,6 +56,12 @@ func (u *Ubios) Setup() error {
 	if u.cfg.FirstListener().IsDirectDnsListener() {
 		return nil
 	}
+	// Install checks this only once, and the user can turn the feature on
+	// later. Then some or all LAN queries skip ctrld and the profile, so
+	// report it on each start instead of leaving a partial bypass.
+	if err := conflictingFeature(); err != nil {
+		return err
+	}
 	data, err := dnsmasq.ConfTmplWithCacheDisabled(dnsmasq.ConfigContentTmpl, u.cfg, false)
 	if err != nil {
 		return err
@@ -81,6 +87,18 @@ func (u *Ubios) Cleanup() error {
 	// Restart dnsmasq service.
 	if err := restartDNSMasq(); err != nil {
 		return err
+	}
+	return nil
+}
+
+// conflictingFeature returns the error of a UniFi feature that takes LAN DNS
+// away from ctrld, or nil. Tests replace it.
+var conflictingFeature = func() error {
+	if edgeos.ContentFilteringEnabled() {
+		return edgeos.ErrContentFilteringEnabled
+	}
+	if edgeos.DnsShieldEnabled() {
+		return edgeos.ErrDnsShieldEnabled
 	}
 	return nil
 }

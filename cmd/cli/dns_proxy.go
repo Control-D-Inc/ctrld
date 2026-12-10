@@ -169,6 +169,7 @@ func (p *prog) addCachedResponse(key dnscache.Key, answer *dns.Msg) {
 		expired = now.Add(time.Duration(bounded) * time.Second)
 	}
 	setCachedAnswerTTL(answer, now, expired)
+	stripMacOption(answer)
 	cache.Add(key, dnscache.NewValue(answer, expired))
 }
 
@@ -211,6 +212,7 @@ func (p *prog) addVPNDNSCachedResponse(cache dnscache.Cacher, req *dns.Msg, upst
 	now := time.Now()
 	expire := now.Add(p.vpnDNSCacheLifetime(answer))
 	setCachedAnswerTTL(answer, now, expire)
+	stripMacOption(answer)
 	for _, upstream := range upstreams {
 		cache.Add(dnscache.NewKey(req, upstream), dnscache.NewValue(answer, expire))
 	}
@@ -925,6 +927,9 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 		// covers Active Directory names. The LAN classification below still
 		// runs, so PTR and LAN hostname lookups keep their own handling.
 		ctx = ctrld.LanQueryCtx(ctx)
+		// Nor may a Control D address that a network handed out, such as an
+		// office router's 76.76.2.22, still in the list after the move (#779).
+		ctx = ctrld.NoControlDQueryCtx(ctx)
 		ctrld.Log(ctx, mainLog.Load().Debug(), "%s -> %v", req.ufr.matchedPolicy, upstreams)
 	}
 	if nat64Discovery {
@@ -1363,11 +1368,13 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 		ctrld.Log(ctx, mainLog.Load().Debug(), "internal domain resolvers did not resolve the query; trying network resolvers")
 		answer, negative := p.resolveInternalDomainOnNetwork(ctx, req.msg)
 		if answer != nil {
+			// The network's answer stands in for the organization resolver
+			// while it is out of reach, so neither the host nor ctrld keeps it
+			// past that: the TTL is capped, and ctrld does not cache it. A
+			// cached copy would sit under the organization resolver's cache key
+			// and be served after the resolver is reachable again.
+			capInternalDomainNetworkTTL(answer)
 			answer.Compress = true
-			if cacheable {
-				p.addCachedResponse(dnscache.NewKey(req.msg, upstreams[0]), answer)
-				ctrld.Log(ctx, mainLog.Load().Debug(), "add cached response")
-			}
 			hostname := ""
 			if req.ci != nil {
 				hostname = req.ci.Hostname
@@ -1378,9 +1385,9 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 		}
 		if negative = betterInternalDomainNegative(internalNegative, negative); negative != nil {
 			ctrld.Log(ctx, mainLog.Load().Debug(), "no resolver resolved the internal domain; returning %s", dns.RcodeToString[negative.Rcode])
-			// See capInternalDomainNegativeTTL: the host must not keep this
+			// See capInternalDomainNetworkTTL: the host must not keep this
 			// answer once the organization resolver is reachable again.
-			capInternalDomainNegativeTTL(negative)
+			capInternalDomainNetworkTTL(negative)
 			negative.Compress = true
 			res.answer = negative
 			return res
@@ -1723,6 +1730,60 @@ func ipAndMacFromMsg(msg *dns.Msg) (string, string) {
 		}
 	}
 	return ip, mac
+}
+
+// stripMacOption removes the dnsmasq MAC option (EDNS0_OPTION_MAC) from the
+// OPT record of msg. ctrld forwards the option of the client to the upstream,
+// and an upstream can echo it back. The echoed option names the client that
+// asked first, so it must not reach another client from the cache, nor go
+// back to any client: dnsmasq adds the option for the upstream only.
+func stripMacOption(msg *dns.Msg) {
+	opt := msg.IsEdns0()
+	if opt == nil {
+		return
+	}
+	opts := opt.Option[:0:0]
+	for _, o := range opt.Option {
+		if e, ok := o.(*dns.EDNS0_LOCAL); ok && e.Code == EDNS0_OPTION_MAC {
+			continue
+		}
+		opts = append(opts, o)
+	}
+	if len(opts) != len(opt.Option) {
+		opt.Option = opts
+	}
+}
+
+// clientReply returns answer as it is sent to the client that sent request.
+// The reply carries no MAC option (see stripMacOption), and no OPT record if
+// the request had none (RFC 6891 §7): a cached answer keeps the OPT record of
+// the query that filled the cache. answer is not modified; a copy is returned
+// when a change is needed.
+func clientReply(request, answer *dns.Msg) *dns.Msg {
+	opt := answer.IsEdns0()
+	if opt == nil {
+		return answer
+	}
+	if request.IsEdns0() == nil {
+		reply := answer.Copy()
+		extra := reply.Extra[:0:0]
+		for _, rr := range reply.Extra {
+			if _, ok := rr.(*dns.OPT); ok {
+				continue
+			}
+			extra = append(extra, rr)
+		}
+		reply.Extra = extra
+		return reply
+	}
+	for _, o := range opt.Option {
+		if e, ok := o.(*dns.EDNS0_LOCAL); ok && e.Code == EDNS0_OPTION_MAC {
+			reply := answer.Copy()
+			stripMacOption(reply)
+			return reply
+		}
+	}
+	return answer
 }
 
 // stripClientSubnet removes EDNS0_SUBNET from DNS message if the IP is RFC1918 or loopback address,
@@ -2447,6 +2508,12 @@ func (p *prog) handleNetworkChange(delta *networkChangeDelta, isMajorChange bool
 	p.refreshLogHeader()
 	describeInterfaceChanges(changes, interfaceMetaFor)
 	logInterfaceChanges(transitionID, changes)
+	// Before the outcome is decided: a VPN tunnel is not a valid interface, so
+	// its arrival ends as an ignored change, and the first lookup through it
+	// can arrive within seconds (see resetDownInternalDomainFallbackUpstreams).
+	if networkGainedReach(changes) {
+		p.resetDownInternalDomainFallbackUpstreams(internalDomainResetInterface)
+	}
 
 	p.handleDNS64NetworkChange(delta, isMajorChange)
 	p.markOSResolverStaleOnLoss(delta)
@@ -2518,6 +2585,11 @@ func (p *prog) handleNetworkChange(delta *networkChangeDelta, isMajorChange bool
 
 	if !changed {
 		mainLog.Load().Debug().Msg("Ignoring interface change - no valid interfaces affected")
+		// The change is ignored, but a link that was in use went down: its
+		// nameservers must not stay in the OS resolver (#779).
+		if lostUsableLink(before, delta.New, validIfaces) {
+			linkDownOSResolverReadFn(p)
+		}
 		// Minor interface changes can still accompany pf/WFP or VPN DNS changes.
 		// On macOS, bound the immediate full reconciliation so link-local-only
 		// notification storms do not run pfctl/scutil work for every event.
@@ -3220,6 +3292,9 @@ func (p *prog) completeUpstreamRecovery(reason RecoveryReason, gen uint64, recov
 	*outcome = recoveryOutcomeCompleted
 	if interceptRecovery {
 		journal(mainLog.Load().Info()).Msg("DNS intercept recovery complete: disabling DHCP bypass, resuming normal flow")
+		// The bypass sent every name to the network's DNS; from now on the
+		// configured upstreams answer them again.
+		p.dnsRoutingChanged(dnsRoutingRecoveryCompleted)
 	}
 }
 
@@ -3464,7 +3539,10 @@ type udpSizeResponseWriter struct {
 	request *dns.Msg
 }
 
+// WriteMsg writes the client reply of answer (see clientReply), truncated to
+// the UDP size of the request when the client uses UDP.
 func (w udpSizeResponseWriter) WriteMsg(answer *dns.Msg) error {
+	answer = clientReply(w.request, answer)
 	if _, ok := w.RemoteAddr().(*net.UDPAddr); !ok {
 		return w.ResponseWriter.WriteMsg(answer)
 	}
@@ -3480,6 +3558,9 @@ func (w udpSizeResponseWriter) WriteMsg(answer *dns.Msg) error {
 	// Never mutate the original upstream or cached message.
 	reply := answer.Copy()
 	reply.Truncate(size)
+	// Truncate clears Compress when the uncompressed reply fits within size.
+	// Keep compression if the answer asked for it, as before Truncate was used.
+	reply.Compress = reply.Compress || answer.Compress
 
 	return w.ResponseWriter.WriteMsg(reply)
 }

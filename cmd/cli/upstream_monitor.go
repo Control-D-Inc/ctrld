@@ -66,6 +66,9 @@ type upstreamMonitor struct {
 
 	// now is a seam, so a test can set the reported down time.
 	now func() time.Time
+	// onUp is called, with the lock held, when an upstream that was down is
+	// marked up, except when a reload retires the monitor. It must not block.
+	onUp func(upstream string)
 	// after arms a one-shot timer, so a test fires the check itself instead of
 	// waiting for it. nil means time.AfterFunc.
 	after func(time.Duration, func())
@@ -170,6 +173,9 @@ func (um *upstreamMonitor) markUp(upstream, reason string) {
 		return
 	}
 	delete(um.down, upstream)
+	if um.onUp != nil && reason != "reload" {
+		um.onUp(upstream)
+	}
 	journal(mainLog.Load().Info()).
 		Str("upstream", journalUpstreamName(upstream)).
 		Str("state", "up").

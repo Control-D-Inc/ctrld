@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -87,6 +88,10 @@ type vpnDNSManager struct {
 	repeats repeatLogger
 	// Called when VPN DNS server list changes, to update intercept exemptions.
 	onServersChanged vpnDNSExemptFunc
+	// onRoutesChanged is called, with mu held, when a refresh changes the VPN
+	// DNS routes or the domainless servers, so which server answers a name
+	// changed. It must not block. Nil calls nothing.
+	onRoutesChanged func()
 	// publishSources publishes which VPN adapter lists each server, the
 	// process-wide table that queries bind their source from
 	// (ctrld.SetVPNDNSSources). Nil publishes nothing, as in tests that build a
@@ -216,6 +221,8 @@ func (m *vpnDNSManager) refreshOnce(guardAgainstNoNameservers bool) {
 	m.configs = configs
 	m.tunnelResolverIfaces = tunnelResolverIfaces
 	m.publishSourcesLocked(configs)
+	prevRoutes, prevDomainless := m.routes, m.domainlessServers
+	defer m.noteRoutesChangedLocked(prevRoutes, prevDomainless)
 
 	// Build domain -> DNS servers mapping
 	for _, config := range configs {
@@ -334,6 +341,8 @@ func (m *vpnDNSManager) RefreshRoutesOnly() (routes, domainlessServers, exemptio
 	m.configs = configs
 	m.tunnelResolverIfaces = tunnelResolverIfaces
 	m.publishSourcesLocked(configs)
+	prevRoutes, prevDomainless := m.routes, m.domainlessServers
+	defer m.noteRoutesChangedLocked(prevRoutes, prevDomainless)
 	m.routes, _ = buildVPNDNSRoutes(configs)
 
 	var domainless []string
@@ -355,6 +364,47 @@ func (m *vpnDNSManager) RefreshRoutesOnly() (routes, domainlessServers, exemptio
 		len(m.configs), len(m.routes), len(m.domainlessServers), len(currentExemptions))
 	m.updateInterceptExemptionsIfChanged(logger, currentExemptions, "route-only VPN DNS")
 	return len(m.routes), len(m.domainlessServers), len(currentExemptions)
+}
+
+// noteRoutesChangedLocked calls onRoutesChanged when the routes or the
+// domainless servers differ from prevRoutes and prevDomainless. A refresh
+// that finds the same state, which most do, calls nothing. m.mu must be held.
+func (m *vpnDNSManager) noteRoutesChangedLocked(prevRoutes map[string][]string, prevDomainless []string) {
+	if m.onRoutesChanged == nil || m.closed {
+		return
+	}
+	if sameVPNDNSRoutes(prevRoutes, m.routes) && sameServerSet(prevDomainless, m.domainlessServers) {
+		return
+	}
+	m.onRoutesChanged()
+}
+
+// sameVPNDNSRoutes reports whether a and b route every domain to the same
+// set of servers. Nil and empty are the same. Order is ignored: discovery can
+// list the same servers in another order, and an answer cached before that
+// is still right, so it must not cost a flush.
+func sameVPNDNSRoutes(a, b map[string][]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for domain, servers := range a {
+		other, ok := b[domain]
+		if !ok || !sameServerSet(servers, other) {
+			return false
+		}
+	}
+	return true
+}
+
+// sameServerSet reports whether a and b hold the same servers in any order.
+func sameServerSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	a, b = slices.Clone(a), slices.Clone(b)
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.Equal(a, b)
 }
 
 func (m *vpnDNSManager) markInterceptExemptionsApplied(applied []vpnDNSExemption) {

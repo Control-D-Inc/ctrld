@@ -583,9 +583,11 @@ func run(appCallback *AppCallback, stopCh chan struct{}) {
 		if iface != "" {
 			p.onStarted = append(p.onStarted, func() {
 				mainLog.Load().Debug().Msg("router setup on start")
-				if err := p.router.Setup(); err != nil {
+				err := p.router.Setup()
+				if err != nil {
 					mainLog.Load().Error().Err(err).Msg("could not configure router")
 				}
+				p.health.setRouterSetup(err)
 			})
 			p.onStopped = append(p.onStopped, func() {
 				mainLog.Load().Debug().Msg("router cleanup on stop")
@@ -1932,8 +1934,8 @@ func fieldErrorMsg(fe validator.FieldError) string {
 		return fmt.Sprintf("listener key must be %s: %q", ctrld.ListenerKeyRule, fe.Value())
 	case "iporempty":
 		return fmt.Sprintf("invalid IP format: %s", fe.Value())
-	case "file":
-		return fmt.Sprintf("filed does not exist: %s", fe.Value())
+	case "leasefile":
+		return fmt.Sprintf("must be a file, not a directory, on a path ctrld can access: %s", fe.Value())
 	case "http_url":
 		return fmt.Sprintf("invalid http/https url: %s", fe.Value())
 	}

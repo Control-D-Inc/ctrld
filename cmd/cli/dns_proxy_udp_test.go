@@ -132,3 +132,64 @@ func TestUDPSizeResponseWriter(t *testing.T) {
 		})
 	}
 }
+
+// A reply that fits the client buffer uncompressed must still be sent
+// compressed. dns.Msg.Truncate clears Compress in that case.
+func TestUDPSizeResponseWriterKeepsCompression(t *testing.T) {
+	request := new(dns.Msg)
+	request.SetQuestion("fw.prod.gws.ring.amazon.dev.", dns.TypeA)
+	request.SetEdns0(1232, false)
+
+	answer := new(dns.Msg)
+	answer.SetReply(request)
+	answer.Compress = true
+
+	// A long CNAME chain, where each target repeats the parent suffix.
+	name := "fw.prod.gws.ring.amazon.dev."
+	for i := 0; i < 8; i++ {
+		target := "edge-" + strings.Repeat("a", 10) + "-" + string(rune('a'+i)) + ".prod.gws.ring.amazon.dev."
+		answer.Answer = append(answer.Answer, &dns.CNAME{
+			Hdr:    dns.RR_Header{Name: name, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 60},
+			Target: target,
+		})
+		name = target
+	}
+	answer.Answer = append(answer.Answer, &dns.A{
+		Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+		A:   net.IPv4(192, 0, 2, 1),
+	})
+
+	compressed, err := answer.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	uncompressed := answer.Copy()
+	uncompressed.Compress = false
+	uncompressedWire, err := uncompressed.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(uncompressedWire) > 1232 || len(compressed) >= len(uncompressedWire) {
+		t.Fatalf("bad fixture: compressed %d, uncompressed %d", len(compressed), len(uncompressedWire))
+	}
+
+	capture := &udpSizeTestWriter{remote: &net.UDPAddr{}}
+	writer := udpSizeResponseWriter{ResponseWriter: capture, request: request}
+	if err := writer.WriteMsg(answer); err != nil {
+		t.Fatal(err)
+	}
+	if capture.written == nil {
+		t.Fatal("no response written")
+	}
+	if capture.written.Truncated {
+		t.Error("TC set on a reply that fits")
+	}
+	wire, err := capture.written.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(wire) != len(compressed) {
+		t.Errorf("UDP reply size = %d, want compressed size %d (uncompressed %d)",
+			len(wire), len(compressed), len(uncompressedWire))
+	}
+}
