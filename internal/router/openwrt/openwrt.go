@@ -25,10 +25,23 @@ const (
 
 var openwrtDnsmasqDefaultConfigPath = filepath.Join(openwrtDNSMasqDefaultConfigDir, openwrtDNSMasqConfigName)
 
-type Openwrt struct {
-	cfg              *ctrld.Config
-	dnsmasqCacheSize string
+// dnsmasqConflictingOptions are UCI dnsmasq options that turn into dnsmasq
+// keywords ctrld also writes in its dnsmasq config. dnsmasq refuses to start
+// when one of them is set twice ("illegal repeated keyword"), so ctrld removes
+// them from UCI while it runs and puts them back on cleanup.
+var dnsmasqConflictingOptions = []string{
+	"cachesize", // --cache-size
+	"addsubnet", // --add-subnet
 }
+
+type Openwrt struct {
+	cfg *ctrld.Config
+	// savedDnsmasqOptions holds the UCI values removed by Setup, keyed by option name.
+	savedDnsmasqOptions map[string]string
+}
+
+// runUCI runs the uci command; tests replace it.
+var runUCI = uci
 
 // New returns a router.Router for configuring/setup/run ctrld on Openwrt routers.
 func New(cfg *ctrld.Config) *Openwrt {
@@ -57,16 +70,8 @@ func (o *Openwrt) Setup() error {
 		return nil
 	}
 
-	// Save current dnsmasq config cache size if present.
-	if cs, err := uci("get", "dhcp.@dnsmasq[0].cachesize"); err == nil {
-		o.dnsmasqCacheSize = cs
-		if _, err := uci("delete", "dhcp.@dnsmasq[0].cachesize"); err != nil {
-			return err
-		}
-		// Commit.
-		if _, err := uci("commit", "dhcp"); err != nil {
-			return err
-		}
+	if err := o.removeConflictingDnsmasqOptions(); err != nil {
+		return err
 	}
 
 	data, err := dnsmasq.ConfTmpl(dnsmasq.ConfigContentTmpl, o.cfg)
@@ -92,21 +97,62 @@ func (o *Openwrt) Cleanup() error {
 		return err
 	}
 
-	// Restore original value if present.
-	if o.dnsmasqCacheSize != "" {
-		if _, err := uci("set", fmt.Sprintf("dhcp.@dnsmasq[0].cachesize=%s", o.dnsmasqCacheSize)); err != nil {
-			return err
-		}
-		// Commit.
-		if _, err := uci("commit", "dhcp"); err != nil {
-			return err
-		}
+	if err := o.restoreConflictingDnsmasqOptions(); err != nil {
+		return err
 	}
 
 	// Restart dnsmasq service.
 	if err := restartDNSMasq(); err != nil {
 		return err
 	}
+	return nil
+}
+
+// removeConflictingDnsmasqOptions saves and deletes every UCI dnsmasq option
+// in dnsmasqConflictingOptions that is set, then commits once.
+func (o *Openwrt) removeConflictingDnsmasqOptions() error {
+	changed := false
+	for _, name := range dnsmasqConflictingOptions {
+		key := "dhcp.@dnsmasq[0]." + name
+		val, err := runUCI("get", key)
+		if err != nil {
+			continue
+		}
+		if o.savedDnsmasqOptions == nil {
+			o.savedDnsmasqOptions = make(map[string]string)
+		}
+		o.savedDnsmasqOptions[name] = val
+		if _, err := runUCI("delete", key); err != nil {
+			return err
+		}
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	_, err := runUCI("commit", "dhcp")
+	return err
+}
+
+// restoreConflictingDnsmasqOptions sets back the UCI values saved by
+// removeConflictingDnsmasqOptions, then commits once.
+func (o *Openwrt) restoreConflictingDnsmasqOptions() error {
+	if len(o.savedDnsmasqOptions) == 0 {
+		return nil
+	}
+	for _, name := range dnsmasqConflictingOptions {
+		val, ok := o.savedDnsmasqOptions[name]
+		if !ok {
+			continue
+		}
+		if _, err := runUCI("set", fmt.Sprintf("dhcp.@dnsmasq[0].%s=%s", name, val)); err != nil {
+			return err
+		}
+	}
+	if _, err := runUCI("commit", "dhcp"); err != nil {
+		return err
+	}
+	o.savedDnsmasqOptions = nil
 	return nil
 }
 
