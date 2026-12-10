@@ -24,6 +24,7 @@ func TestMobileStartsNoHostTools(t *testing.T) {
 	networkBoundFlushOSCache()
 	osVersion()
 	startupMetadata(context.Background())
+	refreshMetadata(context.Background())
 	if _, err := runNativeTargetCommand(context.Background(), "", "/usr/sbin/scutil"); !errors.Is(err, errNoHostTools) {
 		t.Errorf("runNativeTargetCommand error = %v, want %v", err, errNoHostTools)
 	}

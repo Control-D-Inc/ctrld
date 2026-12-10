@@ -3,6 +3,7 @@ package ctrld
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/Control-D-Inc/ctrld/internal/system"
 )
@@ -30,13 +31,20 @@ var getChassisInfoFn = system.GetChassisInfo
 const (
 	usernameNone    = iota // omit username
 	usernameSession        // username only from an active login session
+	usernameRefresh        // as usernameSession, with the bounded lookup of the periodic refresh
 	usernameFull           // username from DiscoverMainUser; omitted when it returns ""
 )
 
 var (
 	discoverMainUserFn    = DiscoverMainUser
 	discoverSessionUserFn = discoverSessionUser
+	discoverRefreshUserFn = discoverRefreshUser
 )
+
+// refreshUserLookupTimeout bounds the user lookup of the periodic refresh. The
+// lookup runs before the configuration fetch of the same refresh, so a system
+// tool that hangs must not hold the fetch back.
+const refreshUserLookupTimeout = 5 * time.Second
 
 // SystemMetadata collects full system metadata including username discovery.
 // Use for initial provisioning, where full device identification is needed.
@@ -53,9 +61,23 @@ func SystemMetadataStartup(ctx context.Context) map[string]string {
 	return systemMetadata(ctx, usernameSession)
 }
 
+// SystemMetadataRefresh collects the metadata for the periodic configuration
+// refresh of the running daemon (refetch_time). It sends username only when an
+// active login session provides it, so the stored value follows who is logged
+// in instead of who was logged in when the daemon started. It never runs the
+// account-list fallbacks. When nobody is logged in, or the lookup takes longer
+// than refreshUserLookupTimeout, the key is omitted and the API keeps the
+// stored value.
+func SystemMetadataRefresh(ctx context.Context) map[string]string {
+	return systemMetadata(ctx, usernameRefresh)
+}
+
 // SystemMetadataRuntime collects system metadata without username discovery.
-// Use for runtime API calls (config reload, self-uninstall check, deactivation
-// pin refresh) to avoid repeated user enumeration that can trigger EDR alerts.
+// Use for the other runtime API calls (a forced configuration refresh, a
+// maintenance retry, self-uninstall check, deactivation pin refresh, restart
+// validation, a reload by signal or by the reload command), so that the user
+// lookup repeats at most once per refetch_time. The periodic configuration
+// refresh uses SystemMetadataRefresh.
 func SystemMetadataRuntime(ctx context.Context) map[string]string {
 	return systemMetadata(ctx, usernameNone)
 }
@@ -74,6 +96,13 @@ func systemMetadata(ctx context.Context, usernameMode int) map[string]string {
 		}
 	case usernameSession:
 		if user := discoverSessionUserFn(ctx); user != "" {
+			m[metadataUsernameKey] = user
+		}
+	case usernameRefresh:
+		lookupCtx, cancel := context.WithTimeout(ctx, refreshUserLookupTimeout)
+		user := discoverRefreshUserFn(lookupCtx)
+		cancel()
+		if user != "" {
 			m[metadataUsernameKey] = user
 		}
 	}

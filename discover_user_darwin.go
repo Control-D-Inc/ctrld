@@ -58,6 +58,19 @@ func discoverSessionUser(ctx context.Context) string {
 	return ""
 }
 
+// discoverRefreshUser returns the owner of the console, or "" when nobody is
+// logged in. The periodic configuration refresh uses it. It is the first
+// lookup of discoverSessionUser only. The second one starts
+// `scutil -r ConsoleUser`, and -r makes scutil check whether a host of that
+// name is reachable, so it reports no user and the refresh does not repeat it.
+func discoverRefreshUser(ctx context.Context) string {
+	if user := getConsoleUser(ctx); user != "" && user != "root" {
+		ProxyLogger.Load().Debug().Str("method", "stat").Msg("found user via console stat")
+		return user
+	}
+	return ""
+}
+
 // getConsoleUser uses stat to find the owner of /dev/console
 func getConsoleUser(ctx context.Context) string {
 	if isMobile() {
