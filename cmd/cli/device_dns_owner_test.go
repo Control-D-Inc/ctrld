@@ -16,11 +16,17 @@ const (
 	desktop platform = iota
 	android
 	ios
+	openwrtRouter
 )
 
 func stubPlatform(t *testing.T, kind platform) {
 	t.Helper()
+	oldDnsmasq := dnsmasqOwnsDeviceDNSFn
+	dnsmasqOwnsDeviceDNSFn = func() bool { return false }
+	t.Cleanup(func() { dnsmasqOwnsDeviceDNSFn = oldDnsmasq })
 	switch kind {
+	case openwrtRouter:
+		dnsmasqOwnsDeviceDNSFn = func() bool { return true }
 	case ios:
 		stubIOS(t)
 	case android:
@@ -81,6 +87,7 @@ func TestStopDeviceDNSOwnership(t *testing.T) {
 		wantEvents []string
 	}{
 		{"iOS", ios, nil},
+		{"OpenWrt", openwrtRouter, nil},
 		{"Android", android, []string{"reset", "restore static"}},
 		{"desktop", desktop, []string{"reset", "restore static"}},
 	}
@@ -135,5 +142,53 @@ func TestDeviceDNSSinksOnIOS(t *testing.T) {
 
 	if dnsIntercept || interceptMode != "" {
 		t.Errorf("setDNS changed the intercept mode: dnsIntercept=%t, interceptMode=%q", dnsIntercept, interceptMode)
+	}
+}
+
+// On OpenWrt the router's dnsmasq owns the DNS settings of the device. postRun
+// must not reset or set them, so /etc/resolv.conf keeps OpenWrt's symlink, and
+// it must hand back a resolv.conf that an earlier release left in place.
+// Elsewhere it does neither of the last.
+func TestPostRunDeviceDNSOwnershipOnOpenWrt(t *testing.T) {
+	tests := []struct {
+		name         string
+		platform     platform
+		wantResets   int
+		wantReleases int
+	}{
+		{"OpenWrt", openwrtRouter, 0, 1},
+		{"desktop", desktop, 1, 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			stubPlatform(t, tc.platform)
+			oldService, oldAtStart, oldInit, oldRelease := runningAsService, resetDNSAtStartFn, initializeOsResolverWithSystemNameserversFn, releaseResolvConfFn
+			oldMode, oldSource, oldIntercept, oldRemove := interceptMode, interceptModeSource, dnsIntercept, removeInterceptDNSTargetFn
+			t.Cleanup(func() {
+				runningAsService, resetDNSAtStartFn, initializeOsResolverWithSystemNameserversFn, releaseResolvConfFn = oldService, oldAtStart, oldInit, oldRelease
+				interceptMode, interceptModeSource, dnsIntercept, removeInterceptDNSTargetFn = oldMode, oldSource, oldIntercept, oldRemove
+			})
+			runningAsService = func() bool { return true }
+			resets, releases := 0, 0
+			resetDNSAtStartFn = func(*prog) { resets++ }
+			releaseResolvConfFn = func() { releases++ }
+			initializeOsResolverWithSystemNameserversFn = func(bool, string) ([]string, []string) { return nil, nil }
+			removeInterceptDNSTargetFn = func(*prog, string) {}
+			// No listener: on desktop setDNS stops before touching the host.
+			interceptMode, interceptModeSource, dnsIntercept = "off", "", false
+
+			p := &prog{cfg: &ctrld.Config{}, csSetDnsDone: make(chan struct{}, 1)}
+			p.postRun()
+
+			if resets != tc.wantResets {
+				t.Errorf("resetDNSAtStart called %d times, want %d", resets, tc.wantResets)
+			}
+			if releases != tc.wantReleases {
+				t.Errorf("releaseResolvConf called %d times, want %d", releases, tc.wantReleases)
+			}
+			if _, open := <-p.csSetDnsDone; !open {
+				t.Error("postRun did not signal the control server")
+			}
+		})
 	}
 }

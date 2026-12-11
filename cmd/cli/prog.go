@@ -39,6 +39,7 @@ import (
 	ctrldnet "github.com/Control-D-Inc/ctrld/internal/net"
 	"github.com/Control-D-Inc/ctrld/internal/router"
 	"github.com/Control-D-Inc/ctrld/internal/router/dnsmasq"
+	"github.com/Control-D-Inc/ctrld/internal/router/openwrt"
 )
 
 const (
@@ -818,9 +819,22 @@ func (p *prog) preRun() {
 // device. The iOS app owns them, and an iOS extension runs under launchd, so a
 // check for a service run does not exclude it. Android keeps the earlier
 // behavior.
+//
+// On OpenWrt, GL.iNet included, the router's dnsmasq owns them: router Setup
+// points dnsmasq at ctrld, and /etc/resolv.conf already names dnsmasq. Taking
+// over that file as on a Linux host replaced OpenWrt's symlink, and a stop
+// then wrote the WAN's DHCP DNS into it, so the router bypassed dnsmasq.
 func (p *prog) ownsDeviceDNS() bool {
-	return !mobile.IsIOS()
+	return !mobile.IsIOS() && !dnsmasqOwnsDeviceDNSFn()
 }
+
+// dnsmasqOwnsDeviceDNSFn reports whether the router's dnsmasq owns the DNS
+// settings of the device. A variable so tests can act as an OpenWrt router.
+var dnsmasqOwnsDeviceDNSFn = func() bool { return router.Name() == openwrt.Name }
+
+// releaseResolvConfFn hands /etc/resolv.conf back to the system when an earlier
+// ctrld run replaced it. A variable so tests do not touch the host's file.
+var releaseResolvConfFn = releaseResolvConf
 
 func (p *prog) postRun() {
 	if runningAsService() {
@@ -835,6 +849,11 @@ func (p *prog) postRun() {
 		// startDNSIntercept will then prove the rule functionally before adopting it.
 		if ownsDeviceDNS && !p.skipInitialDNSReset() {
 			resetDNSAtStartFn(p)
+		}
+		// A router upgraded from a release that took over /etc/resolv.conf
+		// can still have ctrld's file in place, naming the WAN's DNS.
+		if dnsmasqOwnsDeviceDNSFn() {
+			releaseResolvConfFn()
 		}
 		ns, systemNameservers := initializeOsResolverWithSystemNameserversFn(false, osResolverReasonStart)
 		mainLog.Load().Debug().Msgf("initialized OS resolver with nameservers: %v", ns)
