@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+
+	"github.com/Control-D-Inc/ctrld"
 )
 
 // osResolverStaleHold bounds how long the OS resolver's nameservers count as
@@ -78,6 +80,10 @@ func (p *prog) markOSResolverStaleOnLoss(delta *networkChangeDelta) {
 		p.markOSResolverStale()
 	}
 }
+
+// osResolverHasNetworkNameserversFn reports whether the OS resolver holds a
+// nameserver of the network. A test replaces it.
+var osResolverHasNetworkNameserversFn = ctrld.OsResolverHasNetworkNameservers
 
 // isNAT64DiscoveryQuery reports whether msg is the RFC 7050 NAT64 prefix
 // discovery lookup, AAAA for ipv4only.arpa.

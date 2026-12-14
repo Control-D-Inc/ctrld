@@ -940,6 +940,21 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 		upstreams = []string{upstreamOS}
 		upstreamConfigs = []*ctrld.UpstreamConfig{osUpstreamConfig}
 		ctx = ctrld.LanQueryCtx(ctx)
+		// With no nameserver of the network to ask, there is no DNS64
+		// resolver, so the network has no NAT64 prefix: answer that, as
+		// Control D did before the lookup went to the network (#801). A
+		// SERVFAIL would log a failure for every lookup, and some clients
+		// treat it as a DNS outage. Right after a network change the
+		// nameservers may not be read yet; the lookup then fails as before,
+		// and the stale-resolver handling below drops it so the host retries.
+		if !osResolverHasNetworkNameserversFn() && !p.osResolverStale() {
+			ctrld.Log(ctx, mainLog.Load().Debug(), "NAT64 prefix discovery lookup, no network nameservers; answering no NAT64 prefix")
+			answer := new(dns.Msg)
+			answer.SetReply(req.msg)
+			answer.RecursionAvailable = true
+			res.answer = answer
+			return res
+		}
 		ctrld.Log(ctx, mainLog.Load().Debug(), "NAT64 prefix discovery lookup, using upstreams: %v", upstreams)
 	} else if req.ufr.matched && !req.ufr.networkBound {
 		ctrld.Log(ctx, mainLog.Load().Debug(), "%s, %s, %s -> %v", req.ufr.matchedPolicy, req.ufr.matchedNetwork, req.ufr.matchedRule, upstreams)

@@ -1566,3 +1566,27 @@ func TestNewPrivateResolverLeavesTheOSResolverListsAlone(t *testing.T) {
 		t.Fatalf("spare capacity of the LAN list was written: %v", got)
 	}
 }
+
+// The OS resolver holds a nameserver of the network unless its only server is
+// ctrld's own public fallback, which a LAN query never uses (#801).
+func TestOsResolverHasNetworkNameservers(t *testing.T) {
+	keepOsResolver(t)
+	for _, tc := range []struct {
+		name        string
+		nameservers []string
+		want        bool
+	}{
+		{"fallback only", []string{controldPublicDnsWithPort}, false},
+		{"LAN nameserver", []string{"192.168.1.1:53", controldPublicDnsWithPort}, true},
+		{"public nameserver", []string{"9.9.9.9:53"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resolverMutex.Lock()
+			storeOsResolver(newResolverWithNameserver(tc.nameservers))
+			resolverMutex.Unlock()
+			if got := OsResolverHasNetworkNameservers(); got != tc.want {
+				t.Fatalf("OsResolverHasNetworkNameservers() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
