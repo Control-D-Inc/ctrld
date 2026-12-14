@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/kardianos/service"
@@ -68,6 +69,11 @@ func (o *Openwrt) PreRun() error {
 func (o *Openwrt) Setup() error {
 	if o.cfg.FirstListener().IsDirectDnsListener() {
 		return nil
+	}
+	// GL.iNet Manual DNS can be turned on after the install, so check it on
+	// each start instead of leaving LAN DNS split between ctrld and dnsproxy.
+	if err := glinetManualDNSConflict(o.cfg.FirstListener().Port); err != nil {
+		return err
 	}
 
 	if err := o.removeConflictingDnsmasqOptions(); err != nil {
@@ -153,6 +159,48 @@ func (o *Openwrt) restoreConflictingDnsmasqOptions() error {
 		return err
 	}
 	o.savedDnsmasqOptions = nil
+	return nil
+}
+
+// glinetDNSProxyConfig is the config of the dnsproxy that GL.iNet firmware
+// runs for its "Manual DNS" setting; tests replace it.
+var glinetDNSProxyConfig = "/etc/dnsproxy/dnsproxy.yaml"
+
+// ErrGLiNetManualDNSEnabled is returned by Setup when GL.iNet "Manual DNS" is on.
+var ErrGLiNetManualDNSEnabled = errors.New(`the GL.iNet "Manual DNS" feature is enabled, which conflicts with ctrld: ` +
+	`dnsmasq sends LAN and VPN client DNS to GL.iNet's dnsproxy instead of ctrld, so Control D sees those queries as the router. ` +
+	`Turn off Network > DNS > Manual DNS in the GL.iNet admin panel, then restart ctrld`)
+
+// glinetManualDNSConflict reports ErrGLiNetManualDNSEnabled when GL.iNet
+// "Manual DNS" is on.
+//
+// Manual DNS starts GL.iNet's dnsproxy and adds it to the main dnsmasq as a
+// loopback server (server='127.0.0.1#5453' on firmware 4.11.0). ctrld adds
+// its own server line, so dnsmasq then has two upstreams and can send every
+// query to dnsproxy. A loopback server on any port other than ctrld's counts,
+// because the dnsproxy port is not fixed.
+func glinetManualDNSConflict(ctrldPort int) error {
+	if _, err := os.Stat(glinetDNSProxyConfig); err != nil {
+		return nil
+	}
+	servers, err := runUCI("get", "dhcp.@dnsmasq[0].server")
+	if err != nil {
+		return nil
+	}
+	for _, server := range strings.Fields(servers) {
+		host, port, ok := strings.Cut(server, "#")
+		if !ok {
+			continue
+		}
+		switch host {
+		case "127.0.0.1", "::1", "localhost":
+		default:
+			continue
+		}
+		if port != strconv.Itoa(ctrldPort) {
+			return ErrGLiNetManualDNSEnabled
+		}
+	}
 	return nil
 }
 
