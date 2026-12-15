@@ -597,6 +597,45 @@ Specifying whether the upstream can be used for PTR discovery.
     - `true` for loopback/RFC1918/CGNAT IP address.
     - `false` for public IP address.
 
+### os_fallback
+Specifies whether a query this upstream failed may be retried through the OS resolver.
+
+When every upstream a query is sent to fails, `ctrld` normally retries the query through the OS resolver as a catch-all
+(see [leak_on_upstream_failure](#leak_on_upstream_failure)). The OS resolver can use a public nameserver, and `76.76.2.0`
+when the network gives none. So a private name meant for a private upstream, such as a Tailscale MagicDNS name or a home
+lab or corporate suffix, can be sent to a public resolver, and the client can get, and cache, a public `NXDOMAIN`.
+
+Set `os_fallback = false` on such an upstream. A query sent only to upstreams with `os_fallback = false` then gets
+`SERVFAIL` when they all fail, and is not sent to the OS resolver:
+
+- The query does not take the OS-resolver catch-all.
+- In Intercept mode, the query is not sent to the OS resolver while recovery is active. It goes to its upstreams.
+- The failure does not start the recovery flow of [leak_on_upstream_failure](#leak_on_upstream_failure). The recovery
+  flow exists for the loss of general DNS, not for one unavailable private upstream.
+
+A query sent to a mix of upstreams, some with `os_fallback = false` and some without, keeps the usual behaviour: the
+OS-resolver catch-all and the recovery flow apply as before.
+
+The upstream with the same number as a listener is that listener's default upstream: it serves every query that matches
+no policy rule. Set `os_fallback = false` on it only if you want every such query to get `SERVFAIL` when it fails, instead
+of an answer from the OS resolver, and with no recovery flow.
+
+`ctrld` does not cache this `SERVFAIL`, so the next query asks the upstreams again. A `SERVFAIL` that an upstream
+answers itself is an answer, not a failure: it is cached as set by [cache_servfail_ttl](#cache_servfail_ttl).
+
+Configurations that Control D generates never set this option.
+
+```toml
+[upstream.3]
+  type = "legacy"
+  endpoint = "100.100.100.100:53"
+  os_fallback = false
+```
+
+- Type: boolean
+- Required: no
+- Default: true
+
 ## Network
 The `[network]` section defines networks from which DNS queries can originate from. These are used in policies. You can define multiple networks, and each one can have multiple cidrs.
 

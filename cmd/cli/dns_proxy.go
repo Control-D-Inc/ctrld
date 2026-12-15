@@ -842,7 +842,11 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 	// it fails if none answer; otherwise it falls back to the VPN resolvers and
 	// the network's LAN nameservers, never to the public nameservers the bypass
 	// may use.
-	if dnsIntercept && p.recoveryBypass.Load() && !p.internalDomainExplicitUpstreams(req.ufr.upstreams) {
+	//
+	// Nor does a query that only upstreams set with os_fallback = false serve:
+	// such an upstream is never to be replaced by the OS resolver, so the query
+	// goes to it and gets SERVFAIL if it does not answer.
+	if dnsIntercept && p.recoveryBypass.Load() && !p.internalDomainExplicitUpstreams(req.ufr.upstreams) && !p.noOSFallbackUpstreams(req.ufr.upstreams) {
 		ctrld.Log(ctx, mainLog.Load().Debug(), "Recovery bypass active: forwarding to OS resolver")
 		// The bypass runs before rule handling, so an Active Directory name
 		// needs its LAN mark here too, or it races the domain controller
@@ -1449,8 +1453,13 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 	// already tried the VPN resolvers and the network's LAN nameservers above.
 	// The recovery flow exists for the loss of general DNS, not for one
 	// unavailable internal server, so it is not started either.
+	//
+	// The same holds for a query that only upstreams set with
+	// os_fallback = false serve (see noOSFallbackUpstreams).
 	if p.internalDomainExplicitUpstreams(upstreams) {
 		ctrld.Log(ctx, mainLog.Load().Debug(), "internal domain resolvers unreachable; not using the OS resolver catch all")
+	} else if p.noOSFallbackUpstreams(upstreams) {
+		ctrld.Log(ctx, mainLog.Load().Debug(), "upstreams set with os_fallback = false unreachable; not using the OS resolver catch all")
 	} else if p.leakOnUpstreamFailure() {
 		if p.upstreamMonitorNow().countHealthy(upstreams) == 0 {
 			p.recoveryCancelMu.Lock()
