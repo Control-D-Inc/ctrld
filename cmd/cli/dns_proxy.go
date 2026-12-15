@@ -916,6 +916,11 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 	// 3. Try private resolver.
 	// 4. Try remote upstream.
 	isLanOrPtrQuery := false
+	// lanStage is how many upstreams at the head of the list are the LAN
+	// stage of a LAN/PTR lookup. A negative answer there moves on to the next
+	// upstream; past it, the first remote upstream's answer is served, so an
+	// unanswered private PTR does not go to every remote upstream (#796).
+	lanStage := 0
 	// lanHostnameQuery marks a LAN hostname lookup that may take the NetBIOS/mDNS
 	// fallback when the OS resolver answers NXDOMAIN (issue #674).
 	lanHostnameQuery := false
@@ -985,7 +990,9 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 				res.clientInfo = true
 				return res
 			}
+			remote := len(upstreams)
 			upstreams, upstreamConfigs = p.upstreamsAndUpstreamConfigForPtr(upstreams, upstreamConfigs)
+			lanStage = len(upstreams) - remote
 			ctx = ctrld.LanQueryCtx(ctx)
 			ctrld.Log(ctx, mainLog.Load().Debug(), "private PTR lookup, using upstreams: %v", upstreams)
 		case isLanHostnameQuery(req.msg):
@@ -998,6 +1005,7 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 			}
 			upstreams = []string{upstreamOS}
 			upstreamConfigs = []*ctrld.UpstreamConfig{osUpstreamConfig}
+			lanStage = len(upstreams)
 			ctx = ctrld.LanQueryCtx(ctx)
 			ctrld.Log(ctx, mainLog.Load().Debug(), "lan hostname lookup, using upstreams: %v", upstreams)
 		case req.ufr.networkBound:
@@ -1352,9 +1360,13 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 					upstreams[n], questionString(req.msg), questionString(answer))
 				continue
 			}
-			// We are doing LAN/PTR lookup using private resolver, so always process next one.
-			// Except for the last, we want to send response instead of saying all upstream failed.
-			if answer.Rcode != dns.RcodeSuccess && isLanOrPtrQuery && n != len(upstreamConfigs)-1 {
+			// A LAN/PTR lookup moves on from a negative answer of the LAN stage
+			// (private resolver, local upstreams) to the next upstream. The
+			// first remote upstream's answer is served: a public resolver does
+			// not know a private address, so asking the others only sends the
+			// LAN address to more third parties (#796). The last upstream's
+			// answer is always served instead of saying all upstreams failed.
+			if answer.Rcode != dns.RcodeSuccess && isLanOrPtrQuery && n < lanStage && n != len(upstreamConfigs)-1 {
 				ctrld.Log(ctx, mainLog.Load().Debug(), "no response from %s, process to next upstream", upstreams[n])
 				continue
 			}
@@ -2295,13 +2307,16 @@ func isSrvLanLookup(m *dns.Msg) bool {
 	return q.Qtype == dns.TypeSRV && isLanHostname(q.Name)
 }
 
-// isLanHostname reports whether name is a LAN hostname.
+// isLanHostname reports whether name is a LAN hostname. home.arpa is the
+// RFC 8375 domain for home networks: it has meaning only on the local network,
+// and the public DNS answers NXDOMAIN for it.
 func isLanHostname(name string) bool {
 	name = strings.TrimSuffix(name, ".")
 	return !strings.Contains(name, ".") ||
 		strings.HasSuffix(name, ".domain") ||
 		strings.HasSuffix(name, ".lan") ||
-		strings.HasSuffix(name, ".local")
+		strings.HasSuffix(name, ".local") ||
+		strings.HasSuffix(name, ".home.arpa")
 }
 
 // ipv4ServiceContinuityPrefix is the RFC 7335 IPv4 Service Continuity Prefix

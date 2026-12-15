@@ -742,9 +742,13 @@ If there is no explicitly defined rules, LAN queries will be handled solely by t
 These following domains are considered LAN queries:
 
 - Queries does not have dot `.` in domain name, like `machine1`, `example`, ... (1)
-- Queries have domain ends with: `.domain`, `.lan`, `.local`.                   (2)
+- Queries have domain ends with: `.domain`, `.lan`, `.local`, `.home.arpa` (RFC 8375). (2)
 - All `SRV` queries of LAN hostname (1) + (2).
 - `PTR` queries with private IPs.
+
+A LAN hostname query that ctrld can't answer from its client table goes to the OS resolver only.
+
+A private `PTR` query that the client table can't answer goes to the private resolver, or to the configured upstreams with a private IP, then to the first upstream of the policy. A negative answer from that upstream is served as is: the other upstreams are not asked, so the private IP is not sent to more resolvers. An upstream that does not answer is skipped as usual.
 
 ---
 
