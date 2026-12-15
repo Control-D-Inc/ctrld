@@ -73,7 +73,7 @@ printf '%s\n' '{"mac":"aa:bb:cc:00:00:01","name":"stale name"}'
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"-h\n/run/postgresql\n", "-p\n5434\n", "-U\nunifi_network_admin\n", "-d\nunifi-network\n", "-w\n", "config.user_client"} {
+	for _, want := range []string{"-h\n/run/postgresql\n", "-p\n5434\n", "-U\nunifi_network_admin\n", "-d\nunifi-network\n", "-w\n", "config.user_client", "config.device"} {
 		if !strings.Contains(string(args), want) {
 			t.Errorf("psql args missing %q:\n%s", want, args)
 		}
@@ -134,5 +134,78 @@ func Test_ubiosDiscover_storeDevices_freshRecord(t *testing.T) {
 	}
 	if got := ud.LookupHostnameByMac("aa:bb:cc:00:00:01"); got != "first" {
 		t.Fatalf("got %q, want %q", got, "first")
+	}
+}
+
+// UniFi's own adopted devices (switches, APs) are only in ace.device, not ace.user.
+// A client alias from ace.user must win over the device name for the same MAC.
+func Test_ubiosDiscover_refreshDevices_mongoReadsAdoptedDevices(t *testing.T) {
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "mongo-args")
+	// Print the rows in the order the script asks for them: ace.device, then ace.user.
+	mongo := writeExecutable(t, dir, "mongo", `
+printf '%s\n' "$@" > '`+argsFile+`'
+printf '%s\n' '{"mac":"AA:BB:CC:00:00:10","name":"USW Lite 8"}'
+printf '%s\n' '{"mac":"aa:bb:cc:00:00:11","name":"U6 Pro"}'
+printf '%s\n' '{"mac":"aa:bb:cc:00:00:11","name":"Office AP"}'
+printf '%s\n' '{"mac":"aa:bb:cc:00:00:01","name":"Laptop"}'
+`)
+
+	ud := &ubiosDiscover{mongoPath: mongo, postgresSocket: filepath.Join(dir, "missing-socket")}
+	if err := ud.refreshDevices(); err != nil {
+		t.Fatalf("refreshDevices() error = %v", err)
+	}
+	for mac, want := range map[string]string{
+		"aa:bb:cc:00:00:10": "USW Lite 8",
+		"aa:bb:cc:00:00:11": "Office AP",
+		"aa:bb:cc:00:00:01": "Laptop",
+	} {
+		if got := ud.LookupHostnameByMac(mac); got != want {
+			t.Errorf("LookupHostnameByMac(%q) = %q, want %q", mac, got, want)
+		}
+	}
+
+	args, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	device := strings.Index(string(args), "db.device.find(")
+	user := strings.Index(string(args), "db.user.find(")
+	if device < 0 || user < 0 || device > user {
+		t.Fatalf("mongo script must query ace.device before ace.user:\n%s", args)
+	}
+}
+
+// "mongo --eval" auto-prints only the last expression and caps it at
+// DBQuery.shellBatchSize rows, so each cursor must be printed explicitly.
+func Test_ubiosMongoClientNameScript_printsEveryCursor(t *testing.T) {
+	for _, coll := range []string{"db.device.find(", "db.user.find("} {
+		i := strings.Index(ubiosMongoClientNameScript, coll)
+		if i < 0 {
+			t.Fatalf("script does not query %s:\n%s", coll, ubiosMongoClientNameScript)
+		}
+		stmt, _, _ := strings.Cut(ubiosMongoClientNameScript[i:], ";")
+		if !strings.Contains(stmt, ".forEach(printName)") {
+			t.Errorf("%s cursor is not printed explicitly: %s", coll, stmt)
+		}
+	}
+	if !strings.Contains(ubiosMongoClientNameScript, `print(tojson(d, "", true))`) {
+		t.Errorf("printName must print one JSON object per line:\n%s", ubiosMongoClientNameScript)
+	}
+	if strings.Contains(ubiosMongoClientNameScript, "shellBatchSize") {
+		t.Errorf("script must not depend on shell auto-print batching:\n%s", ubiosMongoClientNameScript)
+	}
+}
+
+func Test_ubiosPostgresClientNameStmt_userClientWins(t *testing.T) {
+	device := strings.Index(ubiosPostgresClientNameStmt, "config.device")
+	user := strings.Index(ubiosPostgresClientNameStmt, "config.user_client")
+	if device < 0 || user < 0 {
+		t.Fatalf("statement must read config.device and config.user_client: %s", ubiosPostgresClientNameStmt)
+	}
+	if !strings.Contains(ubiosPostgresClientNameStmt, "0 AS prio FROM config.device") ||
+		!strings.Contains(ubiosPostgresClientNameStmt, "1 AS prio FROM config.user_client") ||
+		!strings.HasSuffix(ubiosPostgresClientNameStmt, "ORDER BY prio") {
+		t.Fatalf("config.user_client rows must come last: %s", ubiosPostgresClientNameStmt)
 	}
 }
