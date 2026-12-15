@@ -1238,8 +1238,72 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 	// answers, so a name nobody resolves gets a real negative answer.
 	internalFallback := p.internalDomainFallbackUpstreams(upstreams)
 	var internalNegative *dns.Msg
+	// serveAnswer serves answer from upstreams[n]. store is false for an answer
+	// that must not be served from the cache in place of asking the
+	// upstreams again.
+	serveAnswer := func(n int, upstreamConfig *ctrld.UpstreamConfig, answer *dns.Msg, store bool) *proxyResponse {
+		// The NXDOMAIN is where Windows would have tried NetBIOS and mDNS,
+		// had Intercept mode's NRPT rule not stopped it (issue #674).
+		if lanHostnameQuery && answer.Rcode == dns.RcodeNameError && upstreams[n] == upstreamOS {
+			if fallback := p.lanNameFallbackAnswer(ctx, req.msg); fallback != nil {
+				answer = fallback
+			}
+		}
+
+		if vpnRouteUnreachable && isNegativeAnswer(answer) {
+			return p.holdVPNRouteNegative(ctx, req, upstreams, upstreams[n], answer)
+		}
+
+		// set compression, as it is not set by default when unpacking
+		answer.Compress = true
+
+		if cacheable && store {
+			p.addCachedResponse(dnscache.NewKey(req.msg, upstreams[n]), answer)
+			ctrld.Log(ctx, mainLog.Load().Debug(), "add cached response")
+		}
+		hostname := ""
+		if req.ci != nil {
+			hostname = req.ci.Hostname
+		}
+		// DNS64 synthesis for IPv6-only networks without CLAT: applied to the
+		// policy-approved answer only, using the same upstream for the companion
+		// A resolution. No-op unless the network state requires it.
+		var synthesizedPrefix netip.Prefix
+		answer, synthesizedPrefix = p.maybeDNS64(ctx, req.msg, answer, func(aReq *dns.Msg) *dns.Msg {
+			key := dnscache.NewKey(aReq, upstreams[n])
+			if cacheable {
+				if cachedValue := cache.Get(key); cachedValue != nil {
+					now := time.Now()
+					if cachedValue.Expire.After(now) {
+						cached := cachedValue.Msg.Copy()
+						ctrld.SetCacheReply(cached, aReq, cached.Rcode)
+						setCachedAnswerTTL(cached, now, cachedValue.Expire)
+						return cached
+					}
+				}
+			}
+			resolved := resolve(upstreams[n], upstreamConfig, aReq)
+			if cacheable && resolved != nil && sameQuestion(aReq, resolved) {
+				p.addCachedResponse(key, resolved)
+			}
+			return resolved
+		})
+		if cacheable && synthesizedPrefix.IsValid() {
+			p.addCachedResponse(dns64CacheKey(req.msg, upstreams[n], synthesizedPrefix), answer)
+			ctrld.Log(ctx, mainLog.Load().Debug(), "dns64: add cached response variant")
+		}
+		ctrld.Log(ctx, mainLog.Load().Info(), "REPLY: %s -> %s (%s): %s", upstreams[n], req.ufr.srcAddr, hostname, dns.RcodeToString[answer.Rcode])
+		res.answer = answer
+		res.upstream = upstreamConfig.Endpoint
+		return res
+	}
 	// tryUpstreams returns nil when no upstream produced an answer to serve.
 	tryUpstreams := func() *proxyResponse {
+		// failoverAnswer is the last answer passed over for a failover rcode.
+		// When no later upstream answers, it is served: it is a real answer
+		// (a Control D block can be REFUSED), not an outage (issue #795).
+		var failoverAnswer *dns.Msg
+		failoverN := -1
 		for n, upstreamConfig := range upstreamConfigs {
 			if upstreamConfig == nil {
 				continue
@@ -1296,6 +1360,7 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 			}
 			if answer.Rcode != dns.RcodeSuccess && len(upstreamConfigs) > 1 && containRcode(req.failoverRcodes, answer.Rcode) {
 				ctrld.Log(ctx, mainLog.Load().Debug(), "failover rcode matched, process to next upstream")
+				failoverAnswer, failoverN = answer, n
 				continue
 			}
 			if internalFallback && internalDomainFallbackRcode(answer.Rcode) {
@@ -1304,61 +1369,14 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 				internalNegative = betterInternalDomainNegative(internalNegative, answer)
 				continue
 			}
-
-			// The NXDOMAIN is where Windows would have tried NetBIOS and mDNS,
-			// had Intercept mode's NRPT rule not stopped it (issue #674).
-			if lanHostnameQuery && answer.Rcode == dns.RcodeNameError && upstreams[n] == upstreamOS {
-				if fallback := p.lanNameFallbackAnswer(ctx, req.msg); fallback != nil {
-					answer = fallback
-				}
-			}
-
-			if vpnRouteUnreachable && isNegativeAnswer(answer) {
-				return p.holdVPNRouteNegative(ctx, req, upstreams, upstreams[n], answer)
-			}
-
-			// set compression, as it is not set by default when unpacking
-			answer.Compress = true
-
-			if cacheable {
-				p.addCachedResponse(dnscache.NewKey(req.msg, upstreams[n]), answer)
-				ctrld.Log(ctx, mainLog.Load().Debug(), "add cached response")
-			}
-			hostname := ""
-			if req.ci != nil {
-				hostname = req.ci.Hostname
-			}
-			// DNS64 synthesis for IPv6-only networks without CLAT: applied to the
-			// policy-approved answer only, using the same upstream for the companion
-			// A resolution. No-op unless the network state requires it.
-			var synthesizedPrefix netip.Prefix
-			answer, synthesizedPrefix = p.maybeDNS64(ctx, req.msg, answer, func(aReq *dns.Msg) *dns.Msg {
-				key := dnscache.NewKey(aReq, upstreams[n])
-				if cacheable {
-					if cachedValue := cache.Get(key); cachedValue != nil {
-						now := time.Now()
-						if cachedValue.Expire.After(now) {
-							cached := cachedValue.Msg.Copy()
-							ctrld.SetCacheReply(cached, aReq, cached.Rcode)
-							setCachedAnswerTTL(cached, now, cachedValue.Expire)
-							return cached
-						}
-					}
-				}
-				resolved := resolve(upstreams[n], upstreamConfig, aReq)
-				if cacheable && resolved != nil && sameQuestion(aReq, resolved) {
-					p.addCachedResponse(key, resolved)
-				}
-				return resolved
-			})
-			if cacheable && synthesizedPrefix.IsValid() {
-				p.addCachedResponse(dns64CacheKey(req.msg, upstreams[n], synthesizedPrefix), answer)
-				ctrld.Log(ctx, mainLog.Load().Debug(), "dns64: add cached response variant")
-			}
-			ctrld.Log(ctx, mainLog.Load().Info(), "REPLY: %s -> %s (%s): %s", upstreams[n], req.ufr.srcAddr, hostname, dns.RcodeToString[answer.Rcode])
-			res.answer = answer
-			res.upstream = upstreamConfig.Endpoint
-			return res
+			return serveAnswer(n, upstreamConfigs[n], answer, true)
+		}
+		// An Internal Domain in fallback mode keeps its own network fallback.
+		// The answer is not cached: under the last upstream's key, a cache
+		// hit would serve it without asking the earlier upstreams again.
+		if failoverAnswer != nil && !internalFallback {
+			ctrld.Log(ctx, mainLog.Load().Debug(), "every upstream answered with a failover rcode; serving the last answer from %s", upstreams[failoverN])
+			return serveAnswer(failoverN, upstreamConfigs[failoverN], failoverAnswer, false)
 		}
 		return nil
 	}

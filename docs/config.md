@@ -812,6 +812,10 @@ networks = [
 
 If `upstream.0` returns a NXDOMAIN response, the request will be forwarded to `upstream.1` instead of returning immediately to the client.
 
+If every upstream answers with an `RCODE` in `failover_rcodes`, the client gets the last upstream's answer.
+
+Control D can answer a blocked query with `REFUSED` (for example, an `HTTPS` query for a blocked name). With `REFUSED` in `failover_rcodes`, such a block is forwarded to the next upstream, and an upstream that does not apply the same profile can answer it instead.
+
 See all available DNS Rcodes value [here][rcode_link].
 
 [toml_link]: https://toml.io/en
