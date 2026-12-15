@@ -46,20 +46,34 @@ func (r *doqResolver) Resolve(ctx context.Context, msg *dns.Msg) (*dns.Msg, erro
 	return pool.Resolve(ctx, msg)
 }
 
-const doqPoolSize = 16
-
-// doqConnPool manages a pool of QUIC connections for DoQ queries using a buffered channel.
-// A single quic.Transport (and its UDP socket) is shared by every connection in the pool,
-// so the OS socket lifecycle is tied to the pool rather than to each dial. Without this
-// ownership model, a strict DoQ upstream that triggers reconnect churn would leak one
-// caller-owned UDP socket per dial — see github.com/Control-D-Inc/ctrld/issues/309.
+// doqConnPool manages the QUIC connection for DoQ queries. All concurrent
+// queries to the upstream run as streams on one shared connection, as RFC 9250
+// intends, instead of each taking a connection of its own: a burst of queries
+// then costs streams, not QUIC/TLS handshakes. The connection is dialed once
+// and replaced only when it is closed; concurrent queries that find no usable
+// connection wait for the one dial in flight rather than each dialing.
+//
+// A single quic.Transport (and its UDP socket) is shared by every connection
+// the pool dials, so the OS socket lifecycle is tied to the pool rather than to
+// each dial. Without this ownership model, a strict DoQ upstream that triggers
+// reconnect churn would leak one caller-owned UDP socket per dial; see
+// github.com/Control-D-Inc/ctrld/issues/309.
 type doqConnPool struct {
 	uc         *UpstreamConfig
 	addrs      []string
 	port       string
 	tlsConfig  *tls.Config
 	quicConfig *quic.Config
-	conns      chan *doqConn
+
+	// connMu guards conn, dial and connClosed.
+	connMu sync.Mutex
+	// conn is the shared connection, or nil when none has been dialed or the
+	// last one was closed.
+	conn *quic.Conn
+	// dial is the dial in flight, or nil.
+	dial *doqDial
+	// connClosed is set by CloseIdleConnections; the pool then dials no more.
+	connClosed bool
 
 	transportMu   sync.Mutex
 	transport     *quic.Transport
@@ -69,9 +83,26 @@ type doqConnPool struct {
 	closed        bool
 }
 
-type doqConn struct {
+// doqDial is one dial of the shared connection. done is closed when it ends;
+// conn and err are its result, and are set before done is closed.
+type doqDial struct {
+	done chan struct{}
 	conn *quic.Conn
+	err  error
+	// callerDone is set when the dial failed because the context of the query
+	// that ran it ended. That says nothing about the upstream, so the queries
+	// waiting on the dial try again with their own contexts.
+	callerDone bool
 }
+
+// DoQ application error codes, RFC 9250 section 4.3.
+const (
+	doqNoError          = quic.ApplicationErrorCode(0x0)
+	doqProtocolError    = quic.ApplicationErrorCode(0x2)
+	doqRequestCancelled = quic.StreamErrorCode(0x3)
+)
+
+var errDoQPoolClosed = errors.New("doq pool closed")
 
 func newDOQConnPool(uc *UpstreamConfig, addrs []string) *doqConnPool {
 	_, port, _ := net.SplitHostPort(uc.Endpoint)
@@ -96,7 +127,6 @@ func newDOQConnPool(uc *UpstreamConfig, addrs []string) *doqConnPool {
 		port:       port,
 		tlsConfig:  tlsConfig,
 		quicConfig: quicConfig,
-		conns:      make(chan *doqConn, doqPoolSize),
 	}
 
 	// Use SetFinalizer here because we need to call a method on the pool itself.
@@ -109,10 +139,10 @@ func newDOQConnPool(uc *UpstreamConfig, addrs []string) *doqConnPool {
 	return pool
 }
 
-// Resolve performs a DNS query using a pooled QUIC connection.
+// Resolve performs a DNS query on the pool's shared QUIC connection.
 func (p *doqConnPool) Resolve(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 	// Retry logic for transient errors: io.EOF (connection reset),
-	// IdleTimeoutError (stale pooled connection timed out), and
+	// IdleTimeoutError (stale shared connection timed out), and
 	// StreamLimitReachedError (stream credit exhausted before server MAX_STREAMS arrived).
 	for range 5 {
 		answer, err := p.doResolve(ctx, msg)
@@ -139,15 +169,9 @@ func (p *doqConnPool) Resolve(ctx context.Context, msg *dns.Msg) (*dns.Msg, erro
 }
 
 func (p *doqConnPool) doResolve(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
-	conn, err := p.getConn(ctx)
-	if err != nil {
-		return nil, err
-	}
-
 	// Pack the DNS message
 	msgBytes, err := msg.Pack()
 	if err != nil {
-		p.putConn(conn, false)
 		return nil, err
 	}
 
@@ -162,29 +186,47 @@ func (p *doqConnPool) doResolve(ctx context.Context, msg *dns.Msg) (*dns.Msg, er
 		deadline, _ = ctx.Deadline()
 	}
 
+	conn, err := p.getConn(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	// OpenStreamSync blocks until the server's MAX_STREAMS credit arrives,
 	// avoiding the StreamLimitReachedError race that OpenStream (non-blocking)
 	// triggers when the credit replenishment frame is still in flight.
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
-		p.putConn(conn, false)
+		p.dropIfClosed(conn)
 		return nil, err
 	}
 	_ = stream.SetDeadline(deadline)
+
+	// Other queries share the connection, so a failed or timed-out query
+	// cancels only its own stream. The connection is dropped only once QUIC
+	// itself has closed it (dropIfClosed).
+	fail := func(err error) (*dns.Msg, error) {
+		stream.CancelWrite(doqRequestCancelled)
+		stream.CancelRead(doqRequestCancelled)
+		p.dropIfClosed(conn)
+		return nil, err
+	}
+	// A malformed response is a protocol error, which RFC 9250 section 4.3.3
+	// treats as fatal for the connection: close it with DOQ_PROTOCOL_ERROR so
+	// the next query dials a new one.
+	protocolError := func(err error) (*dns.Msg, error) {
+		p.closeConn(conn, doqProtocolError)
+		return nil, err
+	}
 
 	// Write message length (2 bytes) followed by message
 	var msgLen = uint16(len(msgBytes))
 	var msgLenBytes = []byte{byte(msgLen >> 8), byte(msgLen & 0xFF)}
 	if _, err := stream.Write(msgLenBytes); err != nil {
-		stream.Close()
-		p.putConn(conn, false)
-		return nil, err
+		return fail(err)
 	}
 
 	if _, err := stream.Write(msgBytes); err != nil {
-		stream.Close()
-		p.putConn(conn, false)
-		return nil, err
+		return fail(err)
 	}
 
 	// RFC 9250 section 4.2 requires the client to indicate end-of-request by
@@ -193,8 +235,7 @@ func (p *doqConnPool) doResolve(ctx context.Context, msg *dns.Msg) (*dns.Msg, er
 	// Stream.Close closes only the send direction; the receive direction
 	// remains open for the response.
 	if err := stream.Close(); err != nil {
-		p.putConn(conn, false)
-		return nil, err
+		return fail(err)
 	}
 
 	// A DoQ response is a 2-byte length prefix followed by a DNS message.
@@ -205,37 +246,29 @@ func (p *doqConnPool) doResolve(ctx context.Context, msg *dns.Msg) (*dns.Msg, er
 	// a malicious or compromised upstream.
 	buf, err := io.ReadAll(io.LimitReader(stream, doqMaxResponseSize+1))
 	if err != nil {
-		p.putConn(conn, false)
-		return nil, err
+		return fail(err)
 	}
 
 	// io.ReadAll hides io.EOF error, so check for empty buffer.
 	if len(buf) == 0 {
-		p.putConn(conn, false)
-		return nil, io.EOF
+		return protocolError(io.EOF)
 	}
 
 	if len(buf) > doqMaxResponseSize {
-		p.putConn(conn, false)
-		return nil, fmt.Errorf("DoQ response exceeds %d-byte maximum", doqMaxResponseSize)
+		return protocolError(fmt.Errorf("DoQ response exceeds %d-byte maximum", doqMaxResponseSize))
 	}
 
 	// RFC 9250: each DoQ DNS message is encoded as a 2-octet length field
 	// followed by the DNS message. Reject responses that are shorter than
-	// the prefix or whose prefix declares more bytes than were received,
-	// and retire the misbehaving connection. Without this guard, buf[2:]
-	// would panic when len(buf) < 2.
+	// the prefix or whose prefix declares more bytes than were received.
+	// Without this guard, buf[2:] would panic when len(buf) < 2.
 	if len(buf) < 2 {
-		p.putConn(conn, false)
-		return nil, fmt.Errorf("malformed DoQ response: %d byte(s), need >= 2 for length prefix", len(buf))
+		return protocolError(fmt.Errorf("malformed DoQ response: %d byte(s), need >= 2 for length prefix", len(buf)))
 	}
 	respLen := int(buf[0])<<8 | int(buf[1])
 	if 2+respLen > len(buf) {
-		p.putConn(conn, false)
-		return nil, fmt.Errorf("malformed DoQ response: length prefix %d exceeds payload %d", respLen, len(buf)-2)
+		return protocolError(fmt.Errorf("malformed DoQ response: length prefix %d exceeds payload %d", respLen, len(buf)-2))
 	}
-
-	p.putConn(conn, true)
 
 	// Unpack DNS response (skip 2-byte length prefix).
 	answer := new(dns.Msg)
@@ -254,11 +287,11 @@ func (p *doqConnPool) doResolve(ctx context.Context, msg *dns.Msg) (*dns.Msg, er
 	return answer, nil
 }
 
-// warmUp completes one QUIC handshake and keeps the connection in the pool.
-// The handshake verifies the server certificate, and on Windows that can
-// make the OS fetch certificate data over the network. Doing it before ctrld
-// takes over the system DNS keeps those lookups from routing back into the
-// handshake that is waiting for them.
+// warmUp completes one QUIC handshake and keeps the connection as the pool's
+// shared connection. The handshake verifies the server certificate, and on
+// Windows that can make the OS fetch certificate data over the network. Doing
+// it before ctrld takes over the system DNS keeps those lookups from routing
+// back into the handshake that is waiting for them.
 func (p *doqConnPool) warmUp(ctx context.Context) error {
 	conn, err := p.getConn(ctx)
 	if err != nil {
@@ -267,54 +300,95 @@ func (p *doqConnPool) warmUp(ctx context.Context) error {
 	select {
 	case <-conn.HandshakeComplete():
 	case <-ctx.Done():
-		p.putConn(conn, false)
+		// The handshake is still running and queries may share the
+		// connection, so it is left to finish or fail on its own.
 		return ctx.Err()
 	}
 	if err := conn.Context().Err(); err != nil {
-		p.putConn(conn, false)
+		p.dropIfClosed(conn)
 		return context.Cause(conn.Context())
 	}
-	p.putConn(conn, true)
 	return nil
 }
 
-// getConn gets a QUIC connection from the pool or creates a new one.
-// A connection is taken from the channel while in use; putConn returns it.
+// getConn returns the shared QUIC connection, dialing it when there is none or
+// the last one was closed. Only one dial runs at a time: queries that arrive
+// during it wait for its result.
 func (p *doqConnPool) getConn(ctx context.Context) (*quic.Conn, error) {
 	for {
-		select {
-		case dc := <-p.conns:
-			if dc.conn != nil && dc.conn.Context().Err() == nil {
-				return dc.conn, nil
-			}
-			if dc.conn != nil {
-				dc.conn.CloseWithError(quic.ApplicationErrorCode(quic.NoError), "")
-			}
-		default:
-			_, conn, err := p.dialConn(ctx)
-			if err != nil {
-				return nil, err
-			}
-			return conn, nil
+		p.connMu.Lock()
+		if p.connClosed {
+			p.connMu.Unlock()
+			return nil, errDoQPoolClosed
 		}
+		if conn := p.conn; conn != nil {
+			if conn.Context().Err() == nil {
+				p.connMu.Unlock()
+				return conn, nil
+			}
+			p.conn = nil
+			_ = conn.CloseWithError(doqNoError, "")
+		}
+		if d := p.dial; d != nil {
+			p.connMu.Unlock()
+			select {
+			case <-d.done:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			if d.err == nil {
+				// Check the dialed connection again: the pool can have
+				// been closed or the connection lost meanwhile.
+				continue
+			}
+			if d.callerDone {
+				continue
+			}
+			return nil, d.err
+		}
+		d := &doqDial{done: make(chan struct{})}
+		p.dial = d
+		p.connMu.Unlock()
+
+		_, conn, err := p.dialConn(ctx)
+
+		p.connMu.Lock()
+		p.dial = nil
+		if err == nil && p.connClosed {
+			_ = conn.CloseWithError(doqNoError, "")
+			conn, err = nil, errDoQPoolClosed
+		}
+		if err == nil {
+			p.conn = conn
+		}
+		d.conn, d.err, d.callerDone = conn, err, err != nil && ctx.Err() != nil
+		close(d.done)
+		p.connMu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		return conn, nil
 	}
 }
 
-// putConn returns a connection to the pool for reuse by other goroutines.
-func (p *doqConnPool) putConn(conn *quic.Conn, isGood bool) {
-	if !isGood || conn == nil || conn.Context().Err() != nil {
-		if conn != nil {
-			conn.CloseWithError(quic.ApplicationErrorCode(quic.NoError), "")
-		}
+// closeConn closes conn with code and removes it from the pool.
+func (p *doqConnPool) closeConn(conn *quic.Conn, code quic.ApplicationErrorCode) {
+	p.connMu.Lock()
+	if p.conn == conn {
+		p.conn = nil
+	}
+	p.connMu.Unlock()
+	_ = conn.CloseWithError(code, "")
+}
+
+// dropIfClosed removes conn from the pool when QUIC has closed it, so the next
+// query dials a new connection. A connection that is still open is kept: an
+// error on one query's stream does not affect the other queries on it.
+func (p *doqConnPool) dropIfClosed(conn *quic.Conn) {
+	if conn == nil || conn.Context().Err() == nil {
 		return
 	}
-	dc := &doqConn{conn: conn}
-	select {
-	case p.conns <- dc:
-	default:
-		// Channel full, close the connection
-		dc.conn.CloseWithError(quic.ApplicationErrorCode(quic.NoError), "")
-	}
+	p.closeConn(conn, doqNoError)
 }
 
 // dialConn creates a new QUIC connection using parallel dialing like DoH3.
@@ -367,7 +441,7 @@ func (p *doqConnPool) getOrInitTransport() (*quic.Transport, error) {
 	p.transportMu.Lock()
 	defer p.transportMu.Unlock()
 	if p.closed {
-		return nil, errors.New("doq pool closed")
+		return nil, errDoQPoolClosed
 	}
 	if p.transportInit {
 		return p.transport, p.transportErr
@@ -383,21 +457,19 @@ func (p *doqConnPool) getOrInitTransport() (*quic.Transport, error) {
 	return p.transport, nil
 }
 
-// CloseIdleConnections closes all idle connections, the shared quic.Transport,
-// and the pool's UDP socket. Connections currently checked out (in use) get
-// terminated by the transport close as well — without that, the OS socket
-// would remain bound to a goroutine that the caller cannot reach to clean up.
+// CloseIdleConnections closes the shared connection, the shared
+// quic.Transport, and the pool's UDP socket. The pool then dials no more.
+// Queries still running on the connection are terminated: without that, the
+// OS socket would remain bound to a goroutine that the caller cannot reach to
+// clean up.
 func (p *doqConnPool) CloseIdleConnections() {
-drain:
-	for {
-		select {
-		case dc := <-p.conns:
-			if dc.conn != nil {
-				dc.conn.CloseWithError(quic.ApplicationErrorCode(quic.NoError), "")
-			}
-		default:
-			break drain
-		}
+	p.connMu.Lock()
+	p.connClosed = true
+	conn := p.conn
+	p.conn = nil
+	p.connMu.Unlock()
+	if conn != nil {
+		_ = conn.CloseWithError(doqNoError, "")
 	}
 	p.transportMu.Lock()
 	if p.closed {
