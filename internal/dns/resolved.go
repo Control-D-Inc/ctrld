@@ -60,31 +60,39 @@ const (
 	dbusResolvedErrorLinkBusy                 = "org.freedesktop.resolve1.LinkBusy"
 )
 
-var (
-	dbusSetLinkDNS          string
-	dbusSetLinkDomains      string
-	dbusSetLinkDefaultRoute string
-	dbusSetLinkLLMNR        string
-	dbusSetLinkMulticastDNS string
-	dbusSetLinkDNSSEC       string
-	dbusSetLinkDNSOverTLS   string
-	dbusFlushCaches         string
-	dbusRevertLink          string
-)
+// dbusMethods holds the fully qualified link method names of one DBus
+// manager interface: systemd-resolved's or, when resolved answers LinkBusy,
+// systemd-networkd's. Each resolvedManager keeps its own copy, so that two
+// configurators alive at once (the package's own and one created to reset a
+// link) cannot race on, or see, each other's choice of manager.
+type dbusMethods struct {
+	setLinkDNS          string
+	setLinkDomains      string
+	setLinkDefaultRoute string
+	setLinkLLMNR        string
+	setLinkMulticastDNS string
+	setLinkDNSSEC       string
+	setLinkDNSOverTLS   string
+	flushCaches         string
+	revertLink          string
+}
 
-func setDbusMethods(dbusInterface string) {
-	dbusSetLinkDNS = dbusInterface + ".SetLinkDNS"
-	dbusSetLinkDomains = dbusInterface + ".SetLinkDomains"
-	dbusSetLinkDefaultRoute = dbusInterface + ".SetLinkDefaultRoute"
-	dbusSetLinkLLMNR = dbusInterface + ".SetLinkLLMNR"
-	dbusSetLinkMulticastDNS = dbusInterface + ".SetLinkMulticastDNS"
-	dbusSetLinkDNSSEC = dbusInterface + ".SetLinkDNSSEC"
-	dbusSetLinkDNSOverTLS = dbusInterface + ".SetLinkDNSOverTLS"
-	dbusFlushCaches = dbusInterface + ".FlushCaches"
-	dbusRevertLink = dbusInterface + ".RevertLink"
-	if dbusInterface == dbusNetworkdInterface {
-		dbusRevertLink = dbusInterface + ".RevertLinkDNS"
+func dbusMethodsFor(dbusInterface string) dbusMethods {
+	m := dbusMethods{
+		setLinkDNS:          dbusInterface + ".SetLinkDNS",
+		setLinkDomains:      dbusInterface + ".SetLinkDomains",
+		setLinkDefaultRoute: dbusInterface + ".SetLinkDefaultRoute",
+		setLinkLLMNR:        dbusInterface + ".SetLinkLLMNR",
+		setLinkMulticastDNS: dbusInterface + ".SetLinkMulticastDNS",
+		setLinkDNSSEC:       dbusInterface + ".SetLinkDNSSEC",
+		setLinkDNSOverTLS:   dbusInterface + ".SetLinkDNSOverTLS",
+		flushCaches:         dbusInterface + ".FlushCaches",
+		revertLink:          dbusInterface + ".RevertLink",
 	}
+	if dbusInterface == dbusNetworkdInterface {
+		m.revertLink = dbusInterface + ".RevertLinkDNS"
+	}
+	return m
 }
 
 type resolvedLinkNameserver struct {
@@ -113,6 +121,21 @@ type resolvedManager struct {
 	ifidx  int
 
 	configCR chan changeRequest // tracks OSConfigs changes and error responses
+
+	// revertCR asks the run goroutine to hand the link's DNS back to
+	// systemd-networkd (RevertNetworkdLinkDNS).
+	revertCR chan revertRequest
+}
+
+// revertRequest is one RevertNetworkdLinkDNS call: handled is false when the
+// link is not managed through systemd-networkd.
+type revertRequest struct {
+	res chan<- revertResult
+}
+
+type revertResult struct {
+	handled bool
+	err     error
 }
 
 func init() {
@@ -137,6 +160,7 @@ func newResolvedManager(logf logger.Logf, health *health.Tracker, interfaceName 
 		ifidx:  iface.Index,
 
 		configCR: make(chan changeRequest),
+		revertCR: make(chan revertRequest),
 	}
 
 	go mgr.run(ctx)
@@ -167,14 +191,12 @@ func (m *resolvedManager) SetDNS(config OSConfig) error {
 	}
 }
 
-func newResolvedObject(conn *dbus.Conn) dbus.BusObject {
-	setDbusMethods(dbusResolvedInterface)
-	return conn.Object(dbusResolvedObject, dbusResolvedPath)
+func newResolvedObject(conn *dbus.Conn) (dbus.BusObject, dbusMethods) {
+	return conn.Object(dbusResolvedObject, dbusResolvedPath), dbusMethodsFor(dbusResolvedInterface)
 }
 
-func newNetworkdObject(conn *dbus.Conn) dbus.BusObject {
-	setDbusMethods(dbusNetworkdInterface)
-	return conn.Object(dbusNetworkdObject, dbusNetworkdPath)
+func newNetworkdObject(conn *dbus.Conn) (dbus.BusObject, dbusMethods) {
+	return conn.Object(dbusNetworkdObject, dbusNetworkdPath), dbusMethodsFor(dbusNetworkdInterface)
 }
 
 func (m *resolvedManager) run(ctx context.Context) {
@@ -182,6 +204,7 @@ func (m *resolvedManager) run(ctx context.Context) {
 		conn     *dbus.Conn
 		signals  chan *dbus.Signal
 		rManager dbus.BusObject // rManager is the Resolved DBus connection
+		methods  dbusMethods    // link method names of rManager's interface
 	)
 	bo := backoff.NewBackoff("resolved-dbus", m.logf, 30*time.Second)
 	needsReconnect := make(chan bool, 1)
@@ -192,17 +215,19 @@ func (m *resolvedManager) run(ctx context.Context) {
 	}()
 
 	newManager := newResolvedObject
+	usingNetworkd := false
 	func() {
 		conn, err := dbus.SystemBus()
 		if err != nil {
 			m.logf("dbus connection error: %v", err)
 			return
 		}
-		rManager = newManager(conn)
-		if call := rManager.CallWithContext(ctx, dbusRevertLink, 0, m.ifidx); call.Err != nil {
+		rManager, methods = newManager(conn)
+		if call := rManager.CallWithContext(ctx, methods.revertLink, 0, m.ifidx); call.Err != nil {
 			if dbusErr, ok := call.Err.(dbus.Error); ok && dbusErr.Name == dbusResolvedErrorLinkBusy {
 				m.logf("[v1] Using %s as manager", dbusNetworkdObject)
 				newManager = newNetworkdObject
+				usingNetworkd = true
 			}
 		}
 	}()
@@ -227,7 +252,7 @@ func (m *resolvedManager) run(ctx context.Context) {
 			return err
 		}
 
-		rManager = newManager(conn)
+		rManager, methods = newManager(conn)
 
 		// Only receive the DBus signals we need to resync our config on
 		// resolved restart. Failure to set filters isn't a fatal error,
@@ -258,7 +283,7 @@ func (m *resolvedManager) run(ctx context.Context) {
 			// RevertLink resets all per-interface settings on systemd-resolved to defaults.
 			// When ctx goes away systemd-resolved auto reverts.
 			// Keeping for potential use in future refactor.
-			if call := rManager.CallWithContext(ctx, dbusRevertLink, 0, m.ifidx); call.Err != nil {
+			if call := rManager.CallWithContext(ctx, methods.revertLink, 0, m.ifidx); call.Err != nil {
 				m.logf("[v1] RevertLink: %v", call.Err)
 				return
 			}
@@ -271,8 +296,16 @@ func (m *resolvedManager) run(ctx context.Context) {
 				configCR.res <- fmt.Errorf("resolved DBus does not have a connection")
 				continue
 			}
-			err := m.setConfigOverDBus(ctx, rManager, configCR.config)
+			err := m.setConfigOverDBus(ctx, rManager, methods, configCR.config)
 			configCR.res <- err
+		case rr := <-m.revertCR:
+			res := revertNetworkdLink(ctx, rManager, methods, m.ifidx, usingNetworkd)
+			if res.handled && res.err == nil {
+				// The link's DNS is networkd's again; a later resolved restart
+				// must not reprogram the config this manager set before.
+				lastConfig = OSConfig{}
+			}
+			rr.res <- res
 		case <-needsReconnect:
 			if err := reconnect(); err != nil {
 				m.logf("[v1] SystemBus reconnect error %T", err)
@@ -295,7 +328,7 @@ func (m *resolvedManager) run(ctx context.Context) {
 			// The resolved bus name has a new owner, meaning resolved
 			// restarted. Reprogram current config.
 			m.logf("systemd-resolved restarted, syncing DNS config")
-			err := m.setConfigOverDBus(ctx, rManager, lastConfig)
+			err := m.setConfigOverDBus(ctx, rManager, methods, lastConfig)
 			// Set health while holding the lock, because this will
 			// graciously serialize the resync's health outcome with a
 			// concurrent SetDNS call.
@@ -340,7 +373,7 @@ func (m *resolvedManager) isResolvedRestartSignal(signal *dbus.Signal) bool {
 }
 
 // setConfigOverDBus updates resolved DBus config and is only called from the run goroutine.
-func (m *resolvedManager) setConfigOverDBus(ctx context.Context, rManager dbus.BusObject, config OSConfig) error {
+func (m *resolvedManager) setConfigOverDBus(ctx context.Context, rManager dbus.BusObject, methods dbusMethods, config OSConfig) error {
 	ctx, cancel := context.WithTimeout(ctx, reconfigTimeout)
 	defer cancel()
 
@@ -360,7 +393,7 @@ func (m *resolvedManager) setConfigOverDBus(ctx context.Context, rManager dbus.B
 		}
 	}
 	err := rManager.CallWithContext(
-		ctx, dbusSetLinkDNS, 0,
+		ctx, methods.setLinkDNS, 0,
 		m.ifidx, linkNameservers,
 	).Store()
 	if err != nil {
@@ -400,14 +433,14 @@ func (m *resolvedManager) setConfigOverDBus(ctx context.Context, rManager dbus.B
 	}
 
 	err = rManager.CallWithContext(
-		ctx, dbusSetLinkDomains, 0,
+		ctx, methods.setLinkDomains, 0,
 		m.ifidx, linkDomains,
 	).Store()
 	if err != nil && err.Error() == "Argument list too long" { // TODO: better error match
 		// Issue 3188: older systemd-resolved had argument length limits.
 		// Trim out the *.arpa. entries and try again.
 		err = rManager.CallWithContext(
-			ctx, dbusSetLinkDomains, 0,
+			ctx, methods.setLinkDomains, 0,
 			m.ifidx, linkDomainsWithoutReverseDNS(linkDomains),
 		).Store()
 	}
@@ -415,7 +448,7 @@ func (m *resolvedManager) setConfigOverDBus(ctx context.Context, rManager dbus.B
 		return fmt.Errorf("setLinkDomains: %w", err)
 	}
 
-	if call := rManager.CallWithContext(ctx, dbusSetLinkDefaultRoute, 0, m.ifidx, len(config.MatchDomains) == 0); call.Err != nil {
+	if call := rManager.CallWithContext(ctx, methods.setLinkDefaultRoute, 0, m.ifidx, len(config.MatchDomains) == 0); call.Err != nil {
 		if dbusErr, ok := call.Err.(dbus.Error); ok && dbusErr.Name == dbus.ErrMsgUnknownMethod.Name {
 			// on some older systems like Kubuntu 18.04.6 with systemd 237 method SetLinkDefaultRoute is absent,
 			// but otherwise it's working good
@@ -430,26 +463,26 @@ func (m *resolvedManager) setConfigOverDBus(ctx context.Context, rManager dbus.B
 	// or something).
 
 	// Disable LLMNR, we don't do multicast.
-	if call := rManager.CallWithContext(ctx, dbusSetLinkLLMNR, 0, m.ifidx, "no"); call.Err != nil {
+	if call := rManager.CallWithContext(ctx, methods.setLinkLLMNR, 0, m.ifidx, "no"); call.Err != nil {
 		m.logf("[v1] failed to disable LLMNR: %v", call.Err)
 	}
 
 	// Disable mdns.
-	if call := rManager.CallWithContext(ctx, dbusSetLinkMulticastDNS, 0, m.ifidx, "no"); call.Err != nil {
+	if call := rManager.CallWithContext(ctx, methods.setLinkMulticastDNS, 0, m.ifidx, "no"); call.Err != nil {
 		m.logf("[v1] failed to disable mdns: %v", call.Err)
 	}
 
 	// We don't support dnssec consistently right now, force it off to
 	// avoid partial failures when we split DNS internally.
-	if call := rManager.CallWithContext(ctx, dbusSetLinkDNSSEC, 0, m.ifidx, "no"); call.Err != nil {
+	if call := rManager.CallWithContext(ctx, methods.setLinkDNSSEC, 0, m.ifidx, "no"); call.Err != nil {
 		m.logf("[v1] failed to disable DNSSEC: %v", call.Err)
 	}
 
-	if call := rManager.CallWithContext(ctx, dbusSetLinkDNSOverTLS, 0, m.ifidx, "no"); call.Err != nil {
+	if call := rManager.CallWithContext(ctx, methods.setLinkDNSOverTLS, 0, m.ifidx, "no"); call.Err != nil {
 		m.logf("[v1] failed to disable DoT: %v", call.Err)
 	}
 
-	if call := rManager.CallWithContext(ctx, dbusFlushCaches, 0); call.Err != nil {
+	if call := rManager.CallWithContext(ctx, methods.flushCaches, 0); call.Err != nil {
 		m.logf("failed to flush resolved DNS cache: %v", call.Err)
 	}
 	return nil
@@ -457,6 +490,45 @@ func (m *resolvedManager) setConfigOverDBus(ctx context.Context, rManager dbus.B
 
 func (m *resolvedManager) SupportsSplitDNS() bool {
 	return true
+}
+
+// revertNetworkdLink is the run loop's handling of one RevertNetworkdLinkDNS
+// request. It calls networkd's RevertLinkDNS only when networkd manages the
+// link; otherwise it reports handled=false and changes nothing.
+func revertNetworkdLink(ctx context.Context, rManager dbus.BusObject, methods dbusMethods, ifidx int, usingNetworkd bool) revertResult {
+	if !usingNetworkd {
+		return revertResult{}
+	}
+	if rManager == nil {
+		return revertResult{handled: true, err: fmt.Errorf("networkd DBus does not have a connection")}
+	}
+	ctx, cancel := context.WithTimeout(ctx, reconfigTimeout)
+	defer cancel()
+	return revertResult{handled: true, err: rManager.CallWithContext(ctx, methods.revertLink, 0, ifidx).Store()}
+}
+
+// RevertNetworkdLinkDNS hands the link's DNS back to systemd-networkd when
+// networkd manages the link (resolved answered LinkBusy), by calling networkd's
+// RevertLinkDNS. networkd then serves the DNS servers it learned itself: static
+// ones, DHCPv4/DHCPv6 leases and IPv6 router advertisements (RDNSS). It
+// reports handled=false, changing nothing, when resolved manages the link.
+//
+// Setting an empty server list instead, as SetDNS(OSConfig{}) does, leaves
+// networkd with an empty runtime override: the link has no DNS server at all
+// until networkd restarts (ctrld#806).
+func (m *resolvedManager) RevertNetworkdLinkDNS() (handled bool, err error) {
+	res := make(chan revertResult, 1)
+	select {
+	case <-m.ctx.Done():
+		return false, m.ctx.Err()
+	case m.revertCR <- revertRequest{res: res}:
+	}
+	select {
+	case <-m.ctx.Done():
+		return false, m.ctx.Err()
+	case r := <-res:
+		return r.handled, r.err
+	}
 }
 
 func (m *resolvedManager) GetBaseConfig() (OSConfig, error) {
