@@ -3,7 +3,6 @@ package clientinfo
 import (
 	"bufio"
 	"bytes"
-	"encoding/csv"
 	"errors"
 	"fmt"
 	"io"
@@ -388,43 +387,76 @@ func (d *dhcp) keaDhcp4ReadClientInfoFile(name string) error {
 
 // keaDhcp4ReadClientInfoReader performs the same task as keaDhcp4ReadClientInfoFile,
 // but by reading from an io.Reader instead of file.
+//
+// Kea's lease file is not RFC 4180 CSV. Kea splits each row on commas and never
+// quotes a field: it escapes commas and other special characters as "&#x<hex>"
+// instead. The user_context column holds raw JSON, so its quotes are ordinary
+// characters, and a strict CSV reader rejects the row. Each line is split on
+// commas here, and a line that cannot be a lease is skipped, not fatal.
 func (d *dhcp) keaDhcp4ReadClientInfoReader(r io.Reader) error {
-	cr := csv.NewReader(r)
+	br := bufio.NewReader(r)
+	lineNum, skipped, firstSkipped := 0, 0, 0
 	for {
-		record, err := cr.Read()
-		if err == io.EOF {
+		line, readErr := br.ReadString('\n')
+		if readErr != nil && readErr != io.EOF {
+			return readErr
+		}
+		if line != "" {
+			lineNum++
+			if !d.keaDhcp4ReadLeaseLine(strings.TrimRight(line, "\r\n")) {
+				if skipped == 0 {
+					firstSkipped = lineNum
+				}
+				skipped++
+			}
+		}
+		if readErr == io.EOF {
 			break
 		}
-		if err != nil {
-			return err
-		}
-		if len(record) < 9 {
-			continue // hostname is at 9th field, so skipping record with not enough fields.
-		}
-		if record[0] == "address" {
-			continue // skip header.
-		}
-		mac := record[1]
-		if _, err := net.ParseMAC(mac); err != nil { // skip invalid MAC
-			continue
-		}
-		ip := normalizeIP(record[0])
-		if net.ParseIP(ip) == nil {
-			ctrld.ProxyLogger.Load().Warn().Msgf("invalid ip address entry: %q", ip)
-			ip = ""
-		}
-
-		d.mac.Store(ip, mac)
-		d.ip.Store(mac, ip)
-		hostname := record[8]
-		if hostname == "*" {
-			continue
-		}
-		name := normalizeHostname(hostname)
-		d.mac2name.Store(mac, name)
-		d.ip2name.Store(ip, name)
+	}
+	if skipped > 0 {
+		ctrld.ProxyLogger.Load().Warn().
+			Int("skipped", skipped).
+			Int("first_line", firstSkipped).
+			Msg("skipped malformed kea dhcp4 lease lines")
 	}
 	return nil
+}
+
+// keaDhcp4ReadLeaseLine stores the client info of one Kea DHCPv4 lease line.
+// It returns false for a non-empty line that has too few fields to be a lease.
+// The header, blank lines and leases without a valid MAC are skipped silently.
+func (d *dhcp) keaDhcp4ReadLeaseLine(line string) bool {
+	if strings.TrimSpace(line) == "" {
+		return true
+	}
+	record := strings.Split(line, ",")
+	if len(record) < 9 {
+		return false // hostname is at 9th field.
+	}
+	if record[0] == "address" {
+		return true // skip header.
+	}
+	mac := record[1]
+	if _, err := net.ParseMAC(mac); err != nil { // skip invalid MAC
+		return true
+	}
+	ip := normalizeIP(record[0])
+	if net.ParseIP(ip) == nil {
+		ctrld.ProxyLogger.Load().Warn().Msgf("invalid ip address entry: %q", ip)
+		ip = ""
+	}
+
+	d.mac.Store(ip, mac)
+	d.ip.Store(mac, ip)
+	hostname := record[8]
+	if hostname == "*" {
+		return true
+	}
+	name := normalizeHostname(hostname)
+	d.mac2name.Store(mac, name)
+	d.ip2name.Store(ip, name)
+	return true
 }
 
 // addSelf populates current host info to dhcp, so queries from
