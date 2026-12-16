@@ -931,7 +931,13 @@ type countingDoQServer struct {
 
 func newCountingDoQServer(t *testing.T, conf *quic.Config, slow map[string]bool, slowDelay, streamDelay time.Duration) *countingDoQServer {
 	t.Helper()
-	testCert := generateTestCertificate(t)
+	return newCountingDoQServerWithCert(t, generateTestCertificate(t), conf, slow, slowDelay, streamDelay)
+}
+
+// newCountingDoQServerWithCert is newCountingDoQServer with a given
+// certificate, so a second server can stand in for a restarted first one.
+func newCountingDoQServerWithCert(t *testing.T, testCert *testCertificate, conf *quic.Config, slow map[string]bool, slowDelay, streamDelay time.Duration) *countingDoQServer {
+	t.Helper()
 	tlsConfig := &tls.Config{
 		Certificates: []tls.Certificate{testCert.tlsCert},
 		NextProtos:   []string{"doq"},
@@ -1198,5 +1204,133 @@ func TestDoQPool_StreamLimitHonoursDeadline(t *testing.T) {
 	}
 	if got := server.accepted.Load(); got != 1 {
 		t.Fatalf("server accepted %d connections, want 1", got)
+	}
+}
+
+// udpRelay forwards UDP datagrams between one client and a backend that can
+// be swapped, or dropped entirely. Dropping models a peer that went away
+// without a word (a restart that lost its connection state, a path that went
+// dark); swapping the backend models the restarted server coming back.
+type udpRelay struct {
+	conn    *net.UDPConn
+	mu      sync.Mutex
+	client  *net.UDPAddr
+	backend *net.UDPConn
+	drop    bool
+}
+
+func newUDPRelay(t *testing.T, backend string) *udpRelay {
+	t.Helper()
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatalf("relay listen: %v", err)
+	}
+	r := &udpRelay{conn: conn}
+	t.Cleanup(func() {
+		_ = conn.Close()
+		r.mu.Lock()
+		if r.backend != nil {
+			_ = r.backend.Close()
+		}
+		r.mu.Unlock()
+	})
+	r.setBackend(t, backend)
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, from, err := conn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			r.mu.Lock()
+			r.client = from
+			b, drop := r.backend, r.drop
+			r.mu.Unlock()
+			if !drop {
+				_, _ = b.Write(buf[:n])
+			}
+		}
+	}()
+	return r
+}
+
+// setBackend sends further datagrams to addr, from a new source port, so the
+// backend sees the client as a stranger, as a restarted server would.
+func (r *udpRelay) setBackend(t *testing.T, addr string) {
+	t.Helper()
+	raddr, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		t.Fatalf("relay backend %q: %v", addr, err)
+	}
+	b, err := net.DialUDP("udp", nil, raddr)
+	if err != nil {
+		t.Fatalf("relay dial %q: %v", addr, err)
+	}
+	r.mu.Lock()
+	old := r.backend
+	r.backend = b
+	r.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, err := b.Read(buf)
+			if err != nil {
+				return
+			}
+			r.mu.Lock()
+			client, drop := r.client, r.drop
+			r.mu.Unlock()
+			if client != nil && !drop {
+				_, _ = r.conn.WriteToUDP(buf[:n], client)
+			}
+		}
+	}()
+}
+
+func (r *udpRelay) setDrop(drop bool) {
+	r.mu.Lock()
+	r.drop = drop
+	r.mu.Unlock()
+}
+
+// TestDoQPool_SilentPeerConnectionRetired checks that the shared connection is
+// replaced after its peer goes away without closing it: the queries in flight
+// time out, and the next queries dial a new connection instead of timing out
+// on the dead one until QUIC's idle timeout (#797).
+//
+// Not parallel: its relay and second server hold sockets that would count
+// against TestDoQPool_ChurnDoesNotGrowFDs's FD baseline.
+func TestDoQPool_SilentPeerConnectionRetired(t *testing.T) {
+	cert := generateTestCertificate(t)
+	first := newCountingDoQServerWithCert(t, cert, nil, nil, 0, 0)
+	relay := newUDPRelay(t, first.addr)
+	pool := newCountingDoQPool(t, &countingDoQServer{strictDoQServer: &strictDoQServer{cert: cert.cert, addr: relay.conn.LocalAddr().String()}}, 500)
+
+	if errs := resolveConcurrently(pool, 5, queryName, 2*time.Second); errs[0] != nil {
+		t.Fatalf("query before the restart: %v", errs[0])
+	}
+
+	// The server goes away without a word, then comes back with no memory of
+	// the connection. Packets for the old connection get no answer at all.
+	relay.setDrop(true)
+	second := newCountingDoQServerWithCert(t, cert, nil, nil, 0, 0)
+	relay.setBackend(t, second.addr)
+	for i, err := range resolveConcurrently(pool, 5, queryName, 500*time.Millisecond) {
+		if err == nil {
+			t.Fatalf("query %d in flight while the server was gone succeeded", i)
+		}
+	}
+	relay.setDrop(false)
+
+	for i, err := range resolveConcurrently(pool, 10, queryName, 2*time.Second) {
+		if err != nil {
+			t.Fatalf("query %d after the server came back: %v; the dead shared connection was kept", i, err)
+		}
+	}
+	if got := second.accepted.Load(); got != 1 {
+		t.Fatalf("restarted server accepted %d connections, want 1", got)
 	}
 }

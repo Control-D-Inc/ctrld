@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"runtime"
 	"sync"
 	"time"
@@ -194,19 +195,27 @@ func (p *doqConnPool) doResolve(ctx context.Context, msg *dns.Msg) (*dns.Msg, er
 	// OpenStreamSync blocks until the server's MAX_STREAMS credit arrives,
 	// avoiding the StreamLimitReachedError race that OpenStream (non-blocking)
 	// triggers when the credit replenishment frame is still in flight.
+	// Packets received on the connection so far. A query that times out with
+	// none received since is evidence that the peer is gone (see
+	// retireIfSilent), not that the resolver is slow.
+	rx := conn.ConnectionStats().PacketsReceived
+
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
+		p.retireIfSilent(conn, rx, err)
 		p.dropIfClosed(conn)
 		return nil, err
 	}
 	_ = stream.SetDeadline(deadline)
 
 	// Other queries share the connection, so a failed or timed-out query
-	// cancels only its own stream. The connection is dropped only once QUIC
-	// itself has closed it (dropIfClosed).
+	// cancels only its own stream. The connection is dropped once QUIC itself
+	// has closed it (dropIfClosed), or when the query timed out and the peer
+	// sent nothing at all meanwhile (retireIfSilent).
 	fail := func(err error) (*dns.Msg, error) {
 		stream.CancelWrite(doqRequestCancelled)
 		stream.CancelRead(doqRequestCancelled)
+		p.retireIfSilent(conn, rx, err)
 		p.dropIfClosed(conn)
 		return nil, err
 	}
@@ -389,6 +398,51 @@ func (p *doqConnPool) dropIfClosed(conn *quic.Conn) {
 		return
 	}
 	p.closeConn(conn, doqNoError)
+}
+
+// retireIfSilent closes conn when a query on it timed out and the peer sent
+// no packet at all since the query started (rxBefore is the received packet
+// count then).
+//
+// A live peer acknowledges the query within a round trip, even when the
+// resolver behind it is slow to answer, so that timeout leaves the connection
+// to the other queries on it (#759). A peer that restarted or lost the
+// connection without telling the client sends nothing back, and QUIC only
+// notices at its idle timeout. Until then every query on the shared
+// connection waits out its full timeout and fails, burst after burst. Closing
+// the connection here makes the next query dial a new one (#797).
+func (p *doqConnPool) retireIfSilent(conn *quic.Conn, rxBefore uint64, err error) {
+	if conn == nil || conn.Context().Err() != nil || !isTimeoutErr(err) {
+		return
+	}
+	if conn.ConnectionStats().PacketsReceived != rxBefore {
+		return
+	}
+	// Every query of the burst sees the same silence; the first one closes
+	// the connection and logs it.
+	p.connMu.Lock()
+	current := p.conn == conn
+	if current {
+		p.conn = nil
+	}
+	p.connMu.Unlock()
+	if !current {
+		return
+	}
+	ProxyLogger.Load().Debug().Msgf("DoQ query timed out with no packet from %s since it started; closing the shared connection", conn.RemoteAddr())
+	_ = conn.CloseWithError(doqNoError, "")
+}
+
+// isTimeoutErr reports whether err is a deadline or a network timeout.
+func isTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 // dialConn creates a new QUIC connection using parallel dialing like DoH3.
