@@ -60,6 +60,12 @@ func discoverSessionUser(ctx context.Context) string {
 	return ""
 }
 
+// discoverRefreshUser is discoverSessionUser. The periodic configuration
+// refresh uses it.
+func discoverRefreshUser(ctx context.Context) string {
+	return discoverSessionUser(ctx)
+}
+
 // getLoginctlUser uses loginctl to find active users
 func getLoginctlUser(ctx context.Context) string {
 	cmd := exec.CommandContext(ctx, "loginctl", "list-users", "--no-legend")

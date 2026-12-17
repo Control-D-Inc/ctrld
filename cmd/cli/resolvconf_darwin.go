@@ -43,6 +43,9 @@ func setResolvConf(iface *net.Interface, ns []netip.Addr) error {
 	return nil
 }
 
+// releaseResolvConf is a no-op: only OpenWrt routers call it.
+func releaseResolvConf() {}
+
 // shouldWatchResolvconf reports whether ctrld should watch changes to resolv.conf file with given OS configurator.
 func shouldWatchResolvconf() bool {
 	return true

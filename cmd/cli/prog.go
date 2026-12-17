@@ -39,6 +39,7 @@ import (
 	ctrldnet "github.com/Control-D-Inc/ctrld/internal/net"
 	"github.com/Control-D-Inc/ctrld/internal/router"
 	"github.com/Control-D-Inc/ctrld/internal/router/dnsmasq"
+	"github.com/Control-D-Inc/ctrld/internal/router/openwrt"
 )
 
 const (
@@ -818,9 +819,22 @@ func (p *prog) preRun() {
 // device. The iOS app owns them, and an iOS extension runs under launchd, so a
 // check for a service run does not exclude it. Android keeps the earlier
 // behavior.
+//
+// On OpenWrt, GL.iNet included, the router's dnsmasq owns them: router Setup
+// points dnsmasq at ctrld, and /etc/resolv.conf already names dnsmasq. Taking
+// over that file as on a Linux host replaced OpenWrt's symlink, and a stop
+// then wrote the WAN's DHCP DNS into it, so the router bypassed dnsmasq.
 func (p *prog) ownsDeviceDNS() bool {
-	return !mobile.IsIOS()
+	return !mobile.IsIOS() && !dnsmasqOwnsDeviceDNSFn()
 }
+
+// dnsmasqOwnsDeviceDNSFn reports whether the router's dnsmasq owns the DNS
+// settings of the device. A variable so tests can act as an OpenWrt router.
+var dnsmasqOwnsDeviceDNSFn = func() bool { return router.Name() == openwrt.Name }
+
+// releaseResolvConfFn hands /etc/resolv.conf back to the system when an earlier
+// ctrld run replaced it. A variable so tests do not touch the host's file.
+var releaseResolvConfFn = releaseResolvConf
 
 func (p *prog) postRun() {
 	if runningAsService() {
@@ -835,6 +849,11 @@ func (p *prog) postRun() {
 		// startDNSIntercept will then prove the rule functionally before adopting it.
 		if ownsDeviceDNS && !p.skipInitialDNSReset() {
 			resetDNSAtStartFn(p)
+		}
+		// A router upgraded from a release that took over /etc/resolv.conf
+		// can still have ctrld's file in place, naming the WAN's DNS.
+		if dnsmasqOwnsDeviceDNSFn() {
+			releaseResolvConfFn()
 		}
 		ns, systemNameservers := initializeOsResolverWithSystemNameserversFn(false, osResolverReasonStart)
 		mainLog.Load().Debug().Msgf("initialized OS resolver with nameservers: %v", ns)
@@ -863,18 +882,26 @@ func (p *prog) startAPIConfigReload() {
 	}()
 }
 
+// refreshMetadata collects the metadata of the reload request that the
+// refetch_time ticker sends. It adds the user of the active login session, so
+// the API learns who is logged in once per refetch interval. A forced reload
+// and a maintenance retry send ctrld.SystemMetadataRuntime: a DNS query can
+// force a reload, and the user lookup must not run as often as that. Tests
+// replace it.
+var refreshMetadata = ctrld.SystemMetadataRefresh
+
 // fetchUntilDone fills req.Metadata and runs the fetch on its own goroutine.
 // It returns the answer, or ctx.Err() when ctx ends first. The metadata
 // collection queries the system (WMI, system_profiler) without the context,
 // so it does not stop at the cancel, and the stop must not wait for it. The
-// caller reads the globals into fetch, req and dev, because the goroutine can
-// outlive the run, and the next run writes them. The goroutine touches
-// nothing else of the run.
+// caller reads the globals into metadata, fetch, req and dev, because the
+// goroutine can outlive the run, and the next run writes them. The goroutine
+// touches nothing else of the run.
 // fetchGoroutines counts the goroutines of fetchUntilDone. A test waits for
 // them before another test changes a global that they read.
 var fetchGoroutines sync.WaitGroup
 
-func fetchUntilDone(ctx context.Context, fetch resolverConfigFetch, req *controld.ResolverConfigRequest, dev bool) (*controld.ResolverConfig, error) {
+func fetchUntilDone(ctx context.Context, metadata func(context.Context) map[string]string, fetch resolverConfigFetch, req *controld.ResolverConfigRequest, dev bool) (*controld.ResolverConfig, error) {
 	type answer struct {
 		rc  *controld.ResolverConfig
 		err error
@@ -883,7 +910,7 @@ func fetchUntilDone(ctx context.Context, fetch resolverConfigFetch, req *control
 	fetchGoroutines.Add(1)
 	go func() {
 		defer fetchGoroutines.Done()
-		req.Metadata = ctrld.SystemMetadataRuntime(ctx)
+		req.Metadata = metadata(ctx)
 		rc, err := fetch(ctx, req, dev)
 		fetched <- answer{rc, err}
 	}()
@@ -936,12 +963,12 @@ func (p *prog) apiConfigReload() {
 		l.Msgf("current version is not stable, skipping self-upgrade: %s", curVerStr)
 	}
 
-	doReloadApiConfig := func(forced bool, logger zerolog.Logger) {
+	doReloadApiConfig := func(forced bool, metadata func(context.Context) map[string]string, logger zerolog.Logger) {
 		if ctx.Err() != nil {
 			return
 		}
 		req := &controld.ResolverConfigRequest{RawUID: cdUID, Version: rootCmd.Version}
-		resolverConfig, err := fetchUntilDone(ctx, fetchResolverConfigForReload, req, cdDev)
+		resolverConfig, err := fetchUntilDone(ctx, metadata, fetchResolverConfigForReload, req, cdDev)
 		if ctx.Err() != nil {
 			return
 		}
@@ -1062,16 +1089,16 @@ func (p *prog) apiConfigReload() {
 	for {
 		select {
 		case <-p.apiForceReloadCh:
-			doReloadApiConfig(true, logger.With().Bool("forced", true).Logger())
+			doReloadApiConfig(true, ctrld.SystemMetadataRuntime, logger.With().Bool("forced", true).Logger())
 		case <-ticker.C:
-			doReloadApiConfig(false, logger)
+			doReloadApiConfig(false, refreshMetadata, logger)
 		case <-maintenanceRetryC:
 			// The normal ticker or a forced reload may have recovered first.
 			if !p.startedInAPIMaintenance.Load() {
 				maintenanceRetryC = nil
 				continue
 			}
-			doReloadApiConfig(false, logger.With().Bool("maintenance_retry", true).Logger())
+			doReloadApiConfig(false, ctrld.SystemMetadataRuntime, logger.With().Bool("maintenance_retry", true).Logger())
 			if p.startedInAPIMaintenance.Load() {
 				maintenanceRetry.Reset(maintenanceReloadDelay())
 				continue

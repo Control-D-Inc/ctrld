@@ -80,13 +80,32 @@ func IsNetGearOrbi() bool {
 	return Name() == netgear.Name
 }
 
+// Files used by IsGLiNet; tests replace them.
+var (
+	procVersionFile = "/proc/version"
+	// glinetVersionFile holds the GL.iNet firmware version, e.g. "4.11.0".
+	// GL.iNet firmware ships it and stock OpenWrt does not.
+	glinetVersionFile = "/etc/glversion"
+)
+
 // IsGLiNet reports whether the router is an GL.iNet router.
 func IsGLiNet() bool {
 	if Name() != openwrt.Name {
 		return false
 	}
-	buf, _ := os.ReadFile("/proc/version")
-	// The output of /proc/version contains "(glinet@glinet)".
+	return isGLiNetFirmware()
+}
+
+// isGLiNetFirmware reports whether the OpenWrt firmware is built by GL.iNet.
+//
+// Older firmware kernels contain "(glinet@glinet)" in /proc/version. Newer
+// ones do not (4.11.0 on the GL-BE3600 has "(xinxing@gl-System-Product-Name)"),
+// so /etc/glversion is checked too.
+func isGLiNetFirmware() bool {
+	if _, err := os.Stat(glinetVersionFile); err == nil {
+		return true
+	}
+	buf, _ := os.ReadFile(procVersionFile)
 	return bytes.Contains(buf, []byte(" (glinet"))
 }
 

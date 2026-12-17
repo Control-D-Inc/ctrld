@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/kardianos/service"
@@ -25,10 +26,23 @@ const (
 
 var openwrtDnsmasqDefaultConfigPath = filepath.Join(openwrtDNSMasqDefaultConfigDir, openwrtDNSMasqConfigName)
 
-type Openwrt struct {
-	cfg              *ctrld.Config
-	dnsmasqCacheSize string
+// dnsmasqConflictingOptions are UCI dnsmasq options that turn into dnsmasq
+// keywords ctrld also writes in its dnsmasq config. dnsmasq refuses to start
+// when one of them is set twice ("illegal repeated keyword"), so ctrld removes
+// them from UCI while it runs and puts them back on cleanup.
+var dnsmasqConflictingOptions = []string{
+	"cachesize", // --cache-size
+	"addsubnet", // --add-subnet
 }
+
+type Openwrt struct {
+	cfg *ctrld.Config
+	// savedDnsmasqOptions holds the UCI values removed by Setup, keyed by option name.
+	savedDnsmasqOptions map[string]string
+}
+
+// runUCI runs the uci command; tests replace it.
+var runUCI = uci
 
 // New returns a router.Router for configuring/setup/run ctrld on Openwrt routers.
 func New(cfg *ctrld.Config) *Openwrt {
@@ -56,17 +70,14 @@ func (o *Openwrt) Setup() error {
 	if o.cfg.FirstListener().IsDirectDnsListener() {
 		return nil
 	}
+	// GL.iNet Manual DNS can be turned on after the install, so check it on
+	// each start instead of leaving LAN DNS split between ctrld and dnsproxy.
+	if err := glinetManualDNSConflict(o.cfg.FirstListener().Port); err != nil {
+		return err
+	}
 
-	// Save current dnsmasq config cache size if present.
-	if cs, err := uci("get", "dhcp.@dnsmasq[0].cachesize"); err == nil {
-		o.dnsmasqCacheSize = cs
-		if _, err := uci("delete", "dhcp.@dnsmasq[0].cachesize"); err != nil {
-			return err
-		}
-		// Commit.
-		if _, err := uci("commit", "dhcp"); err != nil {
-			return err
-		}
+	if err := o.removeConflictingDnsmasqOptions(); err != nil {
+		return err
 	}
 
 	data, err := dnsmasq.ConfTmpl(dnsmasq.ConfigContentTmpl, o.cfg)
@@ -92,20 +103,103 @@ func (o *Openwrt) Cleanup() error {
 		return err
 	}
 
-	// Restore original value if present.
-	if o.dnsmasqCacheSize != "" {
-		if _, err := uci("set", fmt.Sprintf("dhcp.@dnsmasq[0].cachesize=%s", o.dnsmasqCacheSize)); err != nil {
-			return err
-		}
-		// Commit.
-		if _, err := uci("commit", "dhcp"); err != nil {
-			return err
-		}
+	if err := o.restoreConflictingDnsmasqOptions(); err != nil {
+		return err
 	}
 
 	// Restart dnsmasq service.
 	if err := restartDNSMasq(); err != nil {
 		return err
+	}
+	return nil
+}
+
+// removeConflictingDnsmasqOptions saves and deletes every UCI dnsmasq option
+// in dnsmasqConflictingOptions that is set, then commits once.
+func (o *Openwrt) removeConflictingDnsmasqOptions() error {
+	changed := false
+	for _, name := range dnsmasqConflictingOptions {
+		key := "dhcp.@dnsmasq[0]." + name
+		val, err := runUCI("get", key)
+		if err != nil {
+			continue
+		}
+		if o.savedDnsmasqOptions == nil {
+			o.savedDnsmasqOptions = make(map[string]string)
+		}
+		o.savedDnsmasqOptions[name] = val
+		if _, err := runUCI("delete", key); err != nil {
+			return err
+		}
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	_, err := runUCI("commit", "dhcp")
+	return err
+}
+
+// restoreConflictingDnsmasqOptions sets back the UCI values saved by
+// removeConflictingDnsmasqOptions, then commits once.
+func (o *Openwrt) restoreConflictingDnsmasqOptions() error {
+	if len(o.savedDnsmasqOptions) == 0 {
+		return nil
+	}
+	for _, name := range dnsmasqConflictingOptions {
+		val, ok := o.savedDnsmasqOptions[name]
+		if !ok {
+			continue
+		}
+		if _, err := runUCI("set", fmt.Sprintf("dhcp.@dnsmasq[0].%s=%s", name, val)); err != nil {
+			return err
+		}
+	}
+	if _, err := runUCI("commit", "dhcp"); err != nil {
+		return err
+	}
+	o.savedDnsmasqOptions = nil
+	return nil
+}
+
+// glinetDNSProxyConfig is the config of the dnsproxy that GL.iNet firmware
+// runs for its "Manual DNS" setting; tests replace it.
+var glinetDNSProxyConfig = "/etc/dnsproxy/dnsproxy.yaml"
+
+// ErrGLiNetManualDNSEnabled is returned by Setup when GL.iNet "Manual DNS" is on.
+var ErrGLiNetManualDNSEnabled = errors.New(`the GL.iNet "Manual DNS" feature is enabled, which conflicts with ctrld: ` +
+	`dnsmasq sends LAN and VPN client DNS to GL.iNet's dnsproxy instead of ctrld, so Control D sees those queries as the router. ` +
+	`Turn off Network > DNS > Manual DNS in the GL.iNet admin panel, then restart ctrld`)
+
+// glinetManualDNSConflict reports ErrGLiNetManualDNSEnabled when GL.iNet
+// "Manual DNS" is on.
+//
+// Manual DNS starts GL.iNet's dnsproxy and adds it to the main dnsmasq as a
+// loopback server (server='127.0.0.1#5453' on firmware 4.11.0). ctrld adds
+// its own server line, so dnsmasq then has two upstreams and can send every
+// query to dnsproxy. A loopback server on any port other than ctrld's counts,
+// because the dnsproxy port is not fixed.
+func glinetManualDNSConflict(ctrldPort int) error {
+	if _, err := os.Stat(glinetDNSProxyConfig); err != nil {
+		return nil
+	}
+	servers, err := runUCI("get", "dhcp.@dnsmasq[0].server")
+	if err != nil {
+		return nil
+	}
+	for _, server := range strings.Fields(servers) {
+		host, port, ok := strings.Cut(server, "#")
+		if !ok {
+			continue
+		}
+		switch host {
+		case "127.0.0.1", "::1", "localhost":
+		default:
+			continue
+		}
+		if port != strconv.Itoa(ctrldPort) {
+			return ErrGLiNetManualDNSEnabled
+		}
 	}
 	return nil
 }

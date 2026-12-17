@@ -13,6 +13,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -648,19 +649,26 @@ func TestDoQPool_ChurnDoesNotGrowFDs(t *testing.T) {
 	}
 }
 
-// drainPooledConns removes any idle pooled connections so the next Resolve
+// drainPooledConns closes the pool's shared connection so the next Resolve
 // is forced to dial a fresh one. It does not close the pool's transport.
 func drainPooledConns(p *doqConnPool) {
-	for {
-		select {
-		case dc := <-p.conns:
-			if dc.conn != nil {
-				dc.conn.CloseWithError(quic.ApplicationErrorCode(quic.NoError), "")
-			}
-		default:
-			return
-		}
+	p.connMu.Lock()
+	conn := p.conn
+	p.conn = nil
+	p.connMu.Unlock()
+	if conn != nil {
+		conn.CloseWithError(quic.ApplicationErrorCode(quic.NoError), "")
 	}
+}
+
+// pooledConns reports whether the pool holds a shared connection.
+func pooledConns(p *doqConnPool) int {
+	p.connMu.Lock()
+	defer p.connMu.Unlock()
+	if p.conn == nil {
+		return 0
+	}
+	return 1
 }
 
 func countOpenFDs(t *testing.T) int {
@@ -871,7 +879,7 @@ func TestDoQWarmUp_HandshakeReusedByFirstQuery(t *testing.T) {
 	if got := waitAccepted(1); got != 1 {
 		t.Fatalf("warmUp opened %d connections, want 1", got)
 	}
-	if got := len(pool.conns); got != 1 {
+	if got := pooledConns(pool); got != 1 {
 		t.Fatalf("pool holds %d connections after warmUp, want 1", got)
 	}
 
@@ -903,7 +911,426 @@ func TestDoQWarmUp_HandshakeFailure(t *testing.T) {
 	if err := pool.warmUp(ctx); err == nil {
 		t.Fatal("warmUp succeeded against a server with an untrusted certificate")
 	}
-	if got := len(pool.conns); got != 0 {
+	if got := pooledConns(pool); got != 0 {
 		t.Fatalf("pool holds %d connections after a failed warmUp, want 0", got)
+	}
+}
+
+// countingDoQServer is a FIN-strict DoQ server that counts the connections it
+// accepts. Queries for names in slow are answered only after slowDelay, and
+// streamDelay delays every answer, so tests can hold streams open.
+type countingDoQServer struct {
+	*strictDoQServer
+	accepted    atomic.Int32
+	slowDelay   time.Duration
+	streamDelay time.Duration
+	slow        map[string]bool
+	mu          sync.Mutex
+	conns       []*quic.Conn
+}
+
+func newCountingDoQServer(t *testing.T, conf *quic.Config, slow map[string]bool, slowDelay, streamDelay time.Duration) *countingDoQServer {
+	t.Helper()
+	return newCountingDoQServerWithCert(t, generateTestCertificate(t), conf, slow, slowDelay, streamDelay)
+}
+
+// newCountingDoQServerWithCert is newCountingDoQServer with a given
+// certificate, so a second server can stand in for a restarted first one.
+func newCountingDoQServerWithCert(t *testing.T, testCert *testCertificate, conf *quic.Config, slow map[string]bool, slowDelay, streamDelay time.Duration) *countingDoQServer {
+	t.Helper()
+	tlsConfig := &tls.Config{
+		Certificates: []tls.Certificate{testCert.tlsCert},
+		NextProtos:   []string{"doq"},
+		MinVersion:   tls.VersionTLS12,
+	}
+	listener, err := quic.ListenAddr("127.0.0.1:0", tlsConfig, conf)
+	if err != nil {
+		t.Fatalf("failed to create QUIC listener: %v", err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	s := &countingDoQServer{
+		strictDoQServer: &strictDoQServer{listener: listener, cert: testCert.cert, addr: listener.Addr().String()},
+		slow:            slow,
+		slowDelay:       slowDelay,
+		streamDelay:     streamDelay,
+	}
+	go func() {
+		for {
+			conn, err := listener.Accept(context.Background())
+			if err != nil {
+				return
+			}
+			s.accepted.Add(1)
+			s.mu.Lock()
+			s.conns = append(s.conns, conn)
+			s.mu.Unlock()
+			go func() {
+				for {
+					stream, err := conn.AcceptStream(context.Background())
+					if err != nil {
+						return
+					}
+					go s.handle(stream)
+				}
+			}()
+		}
+	}()
+	return s
+}
+
+func (s *countingDoQServer) handle(stream *quic.Stream) {
+	body, err := io.ReadAll(stream)
+	if err != nil || len(body) < 2 {
+		stream.CancelWrite(0)
+		return
+	}
+	msg := new(dns.Msg)
+	if err := msg.Unpack(body[2:]); err != nil || len(msg.Question) == 0 {
+		stream.CancelWrite(0)
+		return
+	}
+	delay := s.streamDelay
+	if s.slow[msg.Question[0].Name] {
+		delay = s.slowDelay
+	}
+	time.Sleep(delay)
+	defer stream.Close()
+	resp := new(dns.Msg)
+	resp.SetReply(msg)
+	resp.Id = 0
+	b, err := resp.Pack()
+	if err != nil {
+		return
+	}
+	n := uint16(len(b))
+	_, _ = stream.Write(append([]byte{byte(n >> 8), byte(n & 0xFF)}, b...))
+}
+
+// closeAll closes every connection the server accepted, as a server restart
+// or idle timeout would.
+func (s *countingDoQServer) closeAll() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range s.conns {
+		_ = c.CloseWithError(0, "")
+	}
+	s.conns = nil
+}
+
+func newCountingDoQPool(t *testing.T, s *countingDoQServer, timeoutMs int) *doqConnPool {
+	t.Helper()
+	uc := newStrictDoQUpstream(t, s.cert, s.addr, true)
+	uc.Timeout = timeoutMs
+	host, _, _ := net.SplitHostPort(s.addr)
+	pool := newDOQConnPool(uc, []string{host})
+	t.Cleanup(pool.CloseIdleConnections)
+	return pool
+}
+
+// resolveConcurrently runs n queries at once, each with its own timeout, and
+// returns their errors.
+func resolveConcurrently(pool *doqConnPool, n int, name func(i int) string, timeout time.Duration) []error {
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			msg := new(dns.Msg)
+			msg.SetQuestion(name(i), dns.TypeA)
+			_, errs[i] = pool.Resolve(ctx, msg)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	return errs
+}
+
+func queryName(i int) string { return dns.Fqdn(strings.Repeat("a", 1+i%20) + ".example.com") }
+
+// TestDoQPool_ConcurrentQueriesShareOneConnection checks that concurrent
+// queries run as streams on one QUIC connection: a cold burst dials once, and
+// further bursts open no connection at all.
+func TestDoQPool_ConcurrentQueriesShareOneConnection(t *testing.T) {
+	t.Parallel()
+
+	// The delay keeps every stream of a burst open at the same time.
+	server := newCountingDoQServer(t, nil, nil, 0, 50*time.Millisecond)
+	pool := newCountingDoQPool(t, server, 3000)
+
+	for burst := range 3 {
+		for i, err := range resolveConcurrently(pool, 20, queryName, 5*time.Second) {
+			if err != nil {
+				t.Fatalf("burst %d query %d: %v", burst, i, err)
+			}
+		}
+		if got := server.accepted.Load(); got != 1 {
+			t.Fatalf("after burst %d the server accepted %d connections, want 1", burst, got)
+		}
+	}
+}
+
+// TestDoQPool_ClosedConnectionReplacedOnce checks that when the shared
+// connection is closed, a burst of queries dials one replacement, not one
+// each.
+func TestDoQPool_ClosedConnectionReplacedOnce(t *testing.T) {
+	t.Parallel()
+
+	server := newCountingDoQServer(t, nil, nil, 0, 0)
+	pool := newCountingDoQPool(t, server, 3000)
+
+	if errs := resolveConcurrently(pool, 1, queryName, 5*time.Second); errs[0] != nil {
+		t.Fatalf("first query: %v", errs[0])
+	}
+	server.closeAll()
+	// Wait until the client has seen the close, so the burst below starts
+	// from a dead connection rather than racing the CONNECTION_CLOSE frame.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		pool.connMu.Lock()
+		dead := pool.conn != nil && pool.conn.Context().Err() != nil
+		pool.connMu.Unlock()
+		if dead {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	for i, err := range resolveConcurrently(pool, 20, queryName, 5*time.Second) {
+		if err != nil {
+			t.Fatalf("query %d after the close: %v", i, err)
+		}
+	}
+	if got := server.accepted.Load(); got != 2 {
+		t.Fatalf("server accepted %d connections, want 2 (the first and one replacement)", got)
+	}
+}
+
+// TestDoQPool_SlowQueryKeepsSharedConnection checks that a query that hits
+// its own timeout fails alone: the other queries on the shared connection get
+// their answers, and the next queries still use the same connection.
+func TestDoQPool_SlowQueryKeepsSharedConnection(t *testing.T) {
+	t.Parallel()
+
+	slowName := "slow.example.com."
+	server := newCountingDoQServer(t, nil, map[string]bool{slowName: true}, 3*time.Second, 100*time.Millisecond)
+	pool := newCountingDoQPool(t, server, 500)
+
+	name := func(i int) string {
+		if i == 0 {
+			return slowName
+		}
+		return queryName(i)
+	}
+	errs := resolveConcurrently(pool, 10, name, 500*time.Millisecond)
+	if errs[0] == nil {
+		t.Fatal("slow query succeeded, want its own timeout")
+	}
+	for i, err := range errs[1:] {
+		if err != nil {
+			t.Fatalf("query %d sharing the connection with the slow one failed: %v", i+1, err)
+		}
+	}
+
+	for i, err := range resolveConcurrently(pool, 10, queryName, 2*time.Second) {
+		if err != nil {
+			t.Fatalf("query %d after the slow one: %v", i, err)
+		}
+	}
+	if got := server.accepted.Load(); got != 1 {
+		t.Fatalf("server accepted %d connections, want 1: the slow query closed the shared connection", got)
+	}
+}
+
+// TestDoQPool_StreamLimitWaitsForCredit checks that queries beyond the
+// server's MAX_STREAMS limit wait for stream credit on the shared connection
+// instead of failing or dialing more connections.
+func TestDoQPool_StreamLimitWaitsForCredit(t *testing.T) {
+	t.Parallel()
+
+	server := newCountingDoQServer(t, &quic.Config{MaxIncomingStreams: 2}, nil, 0, 50*time.Millisecond)
+	pool := newCountingDoQPool(t, server, 3000)
+
+	for i, err := range resolveConcurrently(pool, 12, queryName, 5*time.Second) {
+		if err != nil {
+			t.Fatalf("query %d: %v", i, err)
+		}
+	}
+	if got := server.accepted.Load(); got != 1 {
+		t.Fatalf("server accepted %d connections, want 1", got)
+	}
+}
+
+// TestDoQPool_StreamLimitHonoursDeadline checks that a query waiting for
+// stream credit gives up at its own deadline rather than hanging.
+func TestDoQPool_StreamLimitHonoursDeadline(t *testing.T) {
+	t.Parallel()
+
+	slow := map[string]bool{}
+	for i := range 2 {
+		slow[queryName(i)] = true
+	}
+	server := newCountingDoQServer(t, &quic.Config{MaxIncomingStreams: 2}, slow, 3*time.Second, 0)
+	pool := newCountingDoQPool(t, server, 3000)
+
+	// Hold both streams the server allows.
+	held := make(chan []error, 1)
+	go func() { held <- resolveConcurrently(pool, 2, queryName, 4*time.Second) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for server.accepted.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	msg := new(dns.Msg)
+	msg.SetQuestion("waiting.example.com.", dns.TypeA)
+	start := time.Now()
+	if _, err := pool.Resolve(ctx, msg); err == nil {
+		t.Fatal("query without stream credit succeeded, want its deadline")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("query without stream credit took %v, want it to stop at its 300ms deadline", elapsed)
+	}
+	for i, err := range <-held {
+		if err != nil {
+			t.Fatalf("held query %d: %v", i, err)
+		}
+	}
+	if got := server.accepted.Load(); got != 1 {
+		t.Fatalf("server accepted %d connections, want 1", got)
+	}
+}
+
+// udpRelay forwards UDP datagrams between one client and a backend that can
+// be swapped, or dropped entirely. Dropping models a peer that went away
+// without a word (a restart that lost its connection state, a path that went
+// dark); swapping the backend models the restarted server coming back.
+type udpRelay struct {
+	conn    *net.UDPConn
+	mu      sync.Mutex
+	client  *net.UDPAddr
+	backend *net.UDPConn
+	drop    bool
+}
+
+func newUDPRelay(t *testing.T, backend string) *udpRelay {
+	t.Helper()
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatalf("relay listen: %v", err)
+	}
+	r := &udpRelay{conn: conn}
+	t.Cleanup(func() {
+		_ = conn.Close()
+		r.mu.Lock()
+		if r.backend != nil {
+			_ = r.backend.Close()
+		}
+		r.mu.Unlock()
+	})
+	r.setBackend(t, backend)
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, from, err := conn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			r.mu.Lock()
+			r.client = from
+			b, drop := r.backend, r.drop
+			r.mu.Unlock()
+			if !drop {
+				_, _ = b.Write(buf[:n])
+			}
+		}
+	}()
+	return r
+}
+
+// setBackend sends further datagrams to addr, from a new source port, so the
+// backend sees the client as a stranger, as a restarted server would.
+func (r *udpRelay) setBackend(t *testing.T, addr string) {
+	t.Helper()
+	raddr, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		t.Fatalf("relay backend %q: %v", addr, err)
+	}
+	b, err := net.DialUDP("udp", nil, raddr)
+	if err != nil {
+		t.Fatalf("relay dial %q: %v", addr, err)
+	}
+	r.mu.Lock()
+	old := r.backend
+	r.backend = b
+	r.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, err := b.Read(buf)
+			if err != nil {
+				return
+			}
+			r.mu.Lock()
+			client, drop := r.client, r.drop
+			r.mu.Unlock()
+			if client != nil && !drop {
+				_, _ = r.conn.WriteToUDP(buf[:n], client)
+			}
+		}
+	}()
+}
+
+func (r *udpRelay) setDrop(drop bool) {
+	r.mu.Lock()
+	r.drop = drop
+	r.mu.Unlock()
+}
+
+// TestDoQPool_SilentPeerConnectionRetired checks that the shared connection is
+// replaced after its peer goes away without closing it: the queries in flight
+// time out, and the next queries dial a new connection instead of timing out
+// on the dead one until QUIC's idle timeout (#797).
+//
+// Not parallel: its relay and second server hold sockets that would count
+// against TestDoQPool_ChurnDoesNotGrowFDs's FD baseline.
+func TestDoQPool_SilentPeerConnectionRetired(t *testing.T) {
+	cert := generateTestCertificate(t)
+	first := newCountingDoQServerWithCert(t, cert, nil, nil, 0, 0)
+	relay := newUDPRelay(t, first.addr)
+	pool := newCountingDoQPool(t, &countingDoQServer{strictDoQServer: &strictDoQServer{cert: cert.cert, addr: relay.conn.LocalAddr().String()}}, 500)
+
+	if errs := resolveConcurrently(pool, 5, queryName, 2*time.Second); errs[0] != nil {
+		t.Fatalf("query before the restart: %v", errs[0])
+	}
+
+	// The server goes away without a word, then comes back with no memory of
+	// the connection. Packets for the old connection get no answer at all.
+	relay.setDrop(true)
+	second := newCountingDoQServerWithCert(t, cert, nil, nil, 0, 0)
+	relay.setBackend(t, second.addr)
+	for i, err := range resolveConcurrently(pool, 5, queryName, 500*time.Millisecond) {
+		if err == nil {
+			t.Fatalf("query %d in flight while the server was gone succeeded", i)
+		}
+	}
+	relay.setDrop(false)
+
+	for i, err := range resolveConcurrently(pool, 10, queryName, 2*time.Second) {
+		if err != nil {
+			t.Fatalf("query %d after the server came back: %v; the dead shared connection was kept", i, err)
+		}
+	}
+	if got := second.accepted.Load(); got != 1 {
+		t.Fatalf("restarted server accepted %d connections, want 1", got)
 	}
 }

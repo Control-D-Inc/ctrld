@@ -53,6 +53,8 @@ func TestMobileStartsNoHostTools(t *testing.T) {
 	OSVersion()
 	newDohOsHeaderValue()
 	SystemMetadataStartup(context.Background())
+	discoverRefreshUser(context.Background())
+	SystemMetadataRefresh(context.Background())
 	SystemMetadata(context.Background())
 	if _, err := DHCPNameserversForInterfaceContext(context.Background(), "en0"); !errors.Is(err, errNoHostTools) {
 		t.Errorf("DHCPNameserversForInterfaceContext error = %v, want %v", err, errNoHostTools)
@@ -78,9 +80,10 @@ func stubOSInfo(t *testing.T) {
 func TestMobileMetadataHasNoHostValues(t *testing.T) {
 	stubMobile(t)
 	stubOSInfo(t)
-	oldSession := discoverSessionUserFn
+	oldSession, oldRefresh := discoverSessionUserFn, discoverRefreshUserFn
 	discoverSessionUserFn = func(context.Context) string { return "session-user" }
-	t.Cleanup(func() { discoverSessionUserFn = oldSession })
+	discoverRefreshUserFn = discoverSessionUserFn
+	t.Cleanup(func() { discoverSessionUserFn, discoverRefreshUserFn = oldSession, oldRefresh })
 
 	m := SystemMetadataStartup(context.Background())
 	if got, want := m[metadataOsKey], OSVersion(); got != want {
@@ -91,6 +94,9 @@ func TestMobileMetadataHasNoHostValues(t *testing.T) {
 	}
 	if user, ok := m[metadataUsernameKey]; ok {
 		t.Errorf("mobile metadata sent username %q", user)
+	}
+	if user, ok := SystemMetadataRefresh(context.Background())[metadataUsernameKey]; ok {
+		t.Errorf("mobile refresh metadata sent username %q", user)
 	}
 	if got := SystemMetadata(context.Background())[metadataUsernameKey]; got != "" {
 		t.Errorf("mobile provisioning metadata sent username %q", got)

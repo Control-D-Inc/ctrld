@@ -1418,7 +1418,7 @@ func TestStartupReportsFailureWhenExternalPolicyNeverRoutes(t *testing.T) {
 		t.Errorf("owner = %v, rule = %q, want GroupPolicy/{GP-RULE}", owner, ruleName)
 	}
 	// Stop the monitor startup launched.
-	_ = p.stopDNSIntercept()
+	stopInterceptAndJoin(t, p)
 }
 
 // TestFakeNRPTOpsPreconditionDetectsBypass guards the guard. The fixtures' promise is that
@@ -1457,6 +1457,19 @@ func startupInterceptMode(t *testing.T) {
 	cfg = ctrld.Config{}
 	cfg.Listener = map[string]*ctrld.ListenerConfig{"0": {IP: "127.0.0.1", Port: 53}}
 	interceptMode, dnsIntercept, hardIntercept = "dns", true, false
+}
+
+// stopInterceptAndJoin stops the intercept a startup test published and waits for the
+// health monitor and NRPT heal goroutines that startup launched for it. Without the join,
+// those goroutines outlive the test and keep calling p.nrptOps() and the fake while the
+// next test installs its own, which is a data race (#720).
+func stopInterceptAndJoin(t *testing.T, p *prog) {
+	t.Helper()
+	state, _ := p.dnsInterceptState.(*wfpState)
+	_ = p.stopDNSIntercept()
+	if state != nil {
+		state.workers.Wait()
+	}
 }
 
 // TestHandbackAbortsWhenTheLocalWriteFails covers the write failure on the put-back path.
@@ -1604,7 +1617,7 @@ func TestStartupKeepsCtrldRuleWhenExternalPolicyCannotRoute(t *testing.T) {
 	if f.hasCtrldGPSibling() {
 		t.Error("startup left ctrld's rule in the GP store beside the administrator's catch-all")
 	}
-	_ = p.stopDNSIntercept()
+	stopInterceptAndJoin(t, p)
 }
 
 // TestStartupDropsAnInheritedGPSibling covers the machine that boots already holding the
@@ -1644,7 +1657,9 @@ func TestStartupDropsAnInheritedGPSibling(t *testing.T) {
 				ctrldGPRule:  true,
 			})
 
-			err := p.startDNSInterceptLocked()
+			// The start result is not asserted here; stopInterceptAndJoin also covers a
+			// start that published no state.
+			_ = p.startDNSInterceptLocked()
 			if f.hasCtrldGPSibling() {
 				t.Error("startup left ctrld's rule in the GP store beside the administrator's catch-all; nothing later removes it")
 			}
@@ -1658,9 +1673,7 @@ func TestStartupDropsAnInheritedGPSibling(t *testing.T) {
 			if !f.hasCtrldRule() {
 				t.Error("no ctrld rule after startup; the host has no route")
 			}
-			if err == nil {
-				_ = p.stopDNSIntercept()
-			}
+			stopInterceptAndJoin(t, p)
 		})
 	}
 }

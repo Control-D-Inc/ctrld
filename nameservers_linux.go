@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/hex"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -80,10 +81,17 @@ func dns6() []string {
 		return nil
 	}
 	defer f.Close()
+	return dns6From(f, virtualInterfaces())
+}
 
+// dns6From reads the gateways of an ipv6_route table as nameservers. It skips
+// a link-local gateway: the table gives the address without its interface
+// zone, and Linux refuses to send to an unzoned link-local address, so the
+// server could never answer. That gateway is often the ISP router on the WAN
+// interface, which need not serve DNS at all (#801).
+func dns6From(r io.Reader, vis set) []string {
 	var dns []string
-	vis := virtualInterfaces()
-	s := bufio.NewScanner(f)
+	s := bufio.NewScanner(r)
 	for s.Scan() {
 		fields := bytes.Fields(s.Bytes())
 		if len(fields) < 4 {
@@ -100,7 +108,7 @@ func dns6() []string {
 			continue
 		}
 		ip := net.IP(gw)
-		if ip.Equal(net.IPv6zero) {
+		if ip.Equal(net.IPv6zero) || ip.IsLinkLocalUnicast() {
 			continue
 		}
 		dns = append(dns, ip.String())

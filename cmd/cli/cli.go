@@ -46,6 +46,7 @@ import (
 	"github.com/Control-D-Inc/ctrld/internal/mobile"
 	ctrldnet "github.com/Control-D-Inc/ctrld/internal/net"
 	"github.com/Control-D-Inc/ctrld/internal/router"
+	"github.com/Control-D-Inc/ctrld/internal/router/merlin"
 )
 
 // selfCheckInternalTestDomain is used for testing ctrld self response to clients.
@@ -1961,7 +1962,32 @@ func shouldAllocateLoopbackIP(ipStr string) bool {
 type listenerConfigCheck struct {
 	IP   bool
 	Port bool
+	// avoidPort53 means the port was not set in the config and the router's
+	// dnsmasq owns port 53, so the probe must not pick port 53.
+	avoidPort53 bool
 }
+
+// listenerRouterName returns the router platform for listener selection. A
+// variable so tests can act as a router.
+var listenerRouterName = router.Name
+
+// routerDnsmasqOwnsPort53 reports whether dnsmasq on the router always owns
+// port 53 and forwards to ctrld.
+//
+// On Merlin, a dnsmasq restart while ctrld starts (the diskmon handler in
+// ctrld.startup, another add-on, or the firmware) frees port 53 for a moment.
+// If ctrld binds it then, the restarted dnsmasq cannot, and the LAN loses DNS
+// and DHCP.
+func routerDnsmasqOwnsPort53() bool {
+	return listenerRouterName() == merlin.Name
+}
+
+// Bind functions used by the listener probe. Variables so tests can decide
+// which addresses are free.
+var (
+	listenerListenPacket = net.ListenPacket
+	listenerListen       = net.Listen
+)
 
 // mobileListenerPort returns hardcoded port for mobile platforms. Tests
 // replace it, because a host can hold port 53.
@@ -2145,7 +2171,8 @@ func tryUpdateListenerConfig(cfg *ctrld.Config, infoLogger *zerolog.Logger, noti
 	nextdnsMode := nextdns != ""
 	// For Windows server with local Dns server running, we can only try on random local IP.
 	hasLocalDnsServer := hasLocalDnsServerRunning()
-	notRouter := router.Name() == ""
+	notRouter := listenerRouterName() == ""
+	avoidPort53 := routerDnsmasqOwnsPort53()
 	isDesktop := ctrld.IsDesktopPlatform()
 	for n, listener := range cfg.Listener {
 		lcc[n] = &listenerConfigCheck{}
@@ -2164,6 +2191,10 @@ func tryUpdateListenerConfig(cfg *ctrld.Config, infoLogger *zerolog.Logger, noti
 		}
 		if listener.Port == 0 {
 			listener.Port = 53
+			if avoidPort53 {
+				listener.Port = 5354
+				lcc[n].avoidPort53 = true
+			}
 			lcc[n].Port = true
 		}
 		// In cd mode, we always try to pick an ip:port pair to work.
@@ -2223,12 +2254,12 @@ func tryUpdateListenerConfig(cfg *ctrld.Config, infoLogger *zerolog.Logger, noti
 	// Created listeners will be kept in listeners slice above, and close
 	// before function finished.
 	tryListen := func(addr string) error {
-		udpLn, udpErr := net.ListenPacket("udp", addr)
+		udpLn, udpErr := listenerListenPacket("udp", addr)
 		if udpLn != nil {
 			closers = append(closers, udpLn)
 		}
 		recordBindAttempt(addr, "udp", udpErr)
-		tcpLn, tcpErr := net.Listen("tcp", addr)
+		tcpLn, tcpErr := listenerListen("tcp", addr)
 		if tcpLn != nil {
 			closers = append(closers, tcpLn)
 		}
@@ -2288,6 +2319,11 @@ func tryUpdateListenerConfig(cfg *ctrld.Config, infoLogger *zerolog.Logger, noti
 		if notRouter {
 			tryOldIPPort5354 = false
 			tryPort5354 = false
+		}
+		// Both fallbacks set port 53.
+		if check.avoidPort53 {
+			tryAllPort53 = false
+			tryLocalhost = false
 		}
 		attempts := 0
 		maxAttempts := 10

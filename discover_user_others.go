@@ -17,3 +17,9 @@ func DiscoverMainUser(ctx context.Context) string {
 func discoverSessionUser(ctx context.Context) string {
 	return ""
 }
+
+// discoverRefreshUser is discoverSessionUser. The periodic configuration
+// refresh uses it.
+func discoverRefreshUser(ctx context.Context) string {
+	return discoverSessionUser(ctx)
+}

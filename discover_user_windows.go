@@ -55,6 +55,12 @@ func discoverSessionUser(ctx context.Context) string {
 	return sessionUser(ctx, false)
 }
 
+// discoverRefreshUser is discoverSessionUser. The periodic configuration
+// refresh uses it, and remote sessions are not used there for the same reason.
+func discoverRefreshUser(ctx context.Context) string {
+	return discoverSessionUser(ctx)
+}
+
 // sessionUser returns the user of the active console session, or with
 // allowRemote of the active remote session with the lowest ID, or "". It
 // never falls back to a guess from the account list.

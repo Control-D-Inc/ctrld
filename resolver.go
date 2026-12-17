@@ -533,6 +533,18 @@ func OsResolverNameservers() []string {
 	return nss
 }
 
+// OsResolverHasNetworkNameservers reports whether the OS resolver holds a
+// nameserver of the network, and not only ctrld's own public fallback, which a
+// LAN query never uses.
+func OsResolverHasNetworkNameservers() bool {
+	for _, ns := range OsResolverNameservers() {
+		if ns != controldPublicDnsWithPort {
+			return true
+		}
+	}
+	return false
+}
+
 // AppendOsResolverNameservers adds additional nameservers to the existing OS resolver
 // without reinitializing it. This is used for late-arriving nameservers such as AD
 // domain controller IPs discovered via background retry.

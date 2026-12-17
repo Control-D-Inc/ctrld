@@ -142,7 +142,113 @@ func resetDnsIgnoreUnusableInterface(iface *net.Interface) error {
 	return resetDNS(iface)
 }
 
-func resetDNS(iface *net.Interface) (err error) {
+// resetDNS gives the interface its network's own DNS servers back.
+//
+// When systemd-networkd manages the link, networkd is asked to serve the
+// servers it learned itself (static, DHCPv4, DHCPv6 and router advertisement
+// RDNSS). The DHCP probe below sees only DHCP: on an IPv6-only network that
+// announces DNS by RDNSS it finds no server, and the empty list it then set
+// left the link with none. ctrld's OS resolver was then left with resolved's
+// stub, which forwards to ctrld itself, and the NAT64 discovery lookup
+// (ipv4only.arpa) failed with SERVFAIL (ctrld#806).
+func resetDNS(iface *net.Interface) error {
+	before := linkDNSFn(iface.Name)
+	handled, err := revertNetworkdLinkDNSFn(iface)
+	if handled && err == nil {
+		waitForLinkDNSFn(iface, before, networkdRevertSettle)
+		return nil
+	}
+	if handled {
+		mainLog.Load().Debug().Err(err).Msg("could not hand the link's DNS back to systemd-networkd; probing DHCP")
+	}
+	return resetDNSFromDHCPFn(iface)
+}
+
+// networkdRevertSettle bounds the wait for resolved to show the servers that
+// networkd serves again after a revert.
+const networkdRevertSettle = 3 * time.Second
+
+// networkdRevertPoll is how often the wait re-reads the link's servers.
+const networkdRevertPoll = 100 * time.Millisecond
+
+var (
+	revertNetworkdLinkDNSFn = revertNetworkdLinkDNS
+	waitForLinkDNSFn        = waitForLinkDNS
+	resetDNSFromDHCPFn      = resetDNSFromDHCP
+	linkDNSFn               = getDNSByResolvectl
+	newLinkConfiguratorFn   = newOSConfigurator
+)
+
+// networkdLinkDNSReverter is implemented by the systemd-resolved configurator.
+type networkdLinkDNSReverter interface {
+	RevertNetworkdLinkDNS() (handled bool, err error)
+}
+
+// revertNetworkdLinkDNS hands the link's DNS back to systemd-networkd. It
+// reports handled=false when networkd does not manage the link.
+func revertNetworkdLinkDNS(iface *net.Interface) (bool, error) {
+	r, err := newLinkConfiguratorFn(logf, iface.Name)
+	if err != nil {
+		return false, err
+	}
+	defer r.Close()
+	rv, ok := r.(networkdLinkDNSReverter)
+	if !ok {
+		return false, nil
+	}
+	handled, err := rv.RevertNetworkdLinkDNS()
+	if handled && err == nil {
+		mainLog.Load().Debug().Str("iface", iface.Name).Msg("handed the link's DNS back to systemd-networkd")
+	}
+	return handled, err
+}
+
+// waitForLinkDNS waits until resolved shows the link's DNS as networkd serves
+// it after the revert, so that the nameserver read that follows sees the
+// network's servers rather than ctrld's listener. before is what resolved
+// showed for the link just before the revert.
+func waitForLinkDNS(iface *net.Interface, before []string, max time.Duration) {
+	deadline := time.Now().Add(max)
+	for {
+		ns := linkDNSFn(iface.Name)
+		if linkDNSSettled(before, ns) {
+			mainLog.Load().Debug().Str("iface", iface.Name).Msgf("link DNS after revert: %v", ns)
+			return
+		}
+		if !time.Now().Before(deadline) {
+			mainLog.Load().Debug().Str("iface", iface.Name).Msgf("link DNS not settled after revert: %v", ns)
+			return
+		}
+		time.Sleep(networkdRevertPoll)
+	}
+}
+
+// linkDNSSettled reports whether now, the link's servers as resolved shows
+// them after a revert, reflects the revert rather than the state before it.
+//
+// A loopback server is ctrld's own listener, which the revert removes: until
+// it is gone resolved has not picked the revert up. Once it is gone, a
+// non-empty list is the network's servers. An empty list is final only when
+// it differs from before, i.e. the listener was there and the network has no
+// server of its own; a link that was already empty (an earlier empty runtime
+// override, ctrld#806) keeps waiting for networkd's servers to show.
+func linkDNSSettled(before, now []string) bool {
+	if slices.ContainsFunc(now, isLoopbackIP) {
+		return false
+	}
+	if len(now) > 0 {
+		return true
+	}
+	return slices.ContainsFunc(before, isLoopbackIP)
+}
+
+func isLoopbackIP(s string) bool {
+	ip := net.ParseIP(s)
+	return ip != nil && ip.IsLoopback()
+}
+
+// resetDNSFromDHCP asks DHCP for the interface's DNS servers and sets them.
+func resetDNSFromDHCP(iface *net.Interface) (err error) {
 	defer func() {
 		if err == nil {
 			return

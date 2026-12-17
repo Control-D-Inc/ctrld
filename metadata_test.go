@@ -22,8 +22,10 @@ func Test_metadata(t *testing.T) {
 }
 
 func TestSystemMetadataUsernameScope(t *testing.T) {
-	oldMain, oldSession := discoverMainUserFn, discoverSessionUserFn
-	t.Cleanup(func() { discoverMainUserFn, discoverSessionUserFn = oldMain, oldSession })
+	oldMain, oldSession, oldRefresh := discoverMainUserFn, discoverSessionUserFn, discoverRefreshUserFn
+	t.Cleanup(func() {
+		discoverMainUserFn, discoverSessionUserFn, discoverRefreshUserFn = oldMain, oldSession, oldRefresh
+	})
 
 	var mainCalls int
 	discoverMainUserFn = func(context.Context) string {
@@ -66,12 +68,52 @@ func TestSystemMetadataUsernameScope(t *testing.T) {
 		}
 	})
 
+	t.Run("refresh with a login session sends that user", func(t *testing.T) {
+		mainCalls = 0
+		discoverSessionUserFn = func(context.Context) string {
+			t.Error("refresh ran the session lookup of the daemon start")
+			return "start-user"
+		}
+		discoverRefreshUserFn = func(ctx context.Context) string {
+			if _, ok := ctx.Deadline(); !ok {
+				t.Error("refresh user lookup has no deadline; a tool that hangs would hold back the configuration fetch")
+			}
+			return "session-user"
+		}
+		if got := SystemMetadataRefresh(context.Background())[metadataUsernameKey]; got != "session-user" {
+			t.Errorf("refresh username = %q, want %q", got, "session-user")
+		}
+		if mainCalls != 0 {
+			t.Error("refresh ran the account-list fallbacks")
+		}
+	})
+
+	t.Run("refresh with no login session omits username", func(t *testing.T) {
+		mainCalls = 0
+		discoverRefreshUserFn = func(context.Context) string { return "" }
+		m := SystemMetadataRefresh(context.Background())
+		if v, ok := m[metadataUsernameKey]; ok {
+			t.Errorf("refresh metadata sent username %q with no login session; the API would overwrite the stored value", v)
+		}
+		if mainCalls != 0 {
+			t.Error("refresh ran the account-list fallbacks")
+		}
+	})
+
+	t.Run("refresh carries the same non-username keys as runtime", func(t *testing.T) {
+		discoverRefreshUserFn = func(context.Context) string { return "" }
+		if f, r := SystemMetadataRefresh(context.Background()), SystemMetadataRuntime(context.Background()); !reflect.DeepEqual(f, r) {
+			t.Errorf("refresh %v and runtime %v differ beyond username", f, r)
+		}
+	})
+
 	t.Run("runtime omits username", func(t *testing.T) {
 		mainCalls = 0
 		discoverSessionUserFn = func(context.Context) string {
 			t.Error("runtime ran session discovery")
 			return "session-user"
 		}
+		discoverRefreshUserFn = discoverSessionUserFn
 		if _, ok := SystemMetadataRuntime(context.Background())[metadataUsernameKey]; ok || mainCalls != 0 {
 			t.Error("runtime metadata included or discovered username")
 		}
@@ -180,6 +222,7 @@ func TestSystemMetadataSkipsChassisLookupOnMobile(t *testing.T) {
 	for name, collect := range map[string]func(context.Context) map[string]string{
 		"provisioning": SystemMetadata,
 		"startup":      SystemMetadataStartup,
+		"refresh":      SystemMetadataRefresh,
 		"runtime":      SystemMetadataRuntime,
 	} {
 		m := collect(context.Background())

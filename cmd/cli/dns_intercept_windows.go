@@ -299,6 +299,10 @@ type wfpState struct {
 	// between two rule names: with a single slot each swap erases the memory of the other
 	// one, and every swap costs another removal of the live rule.
 	handbackAttempts map[string]time.Time
+	// workers tracks the health monitor and the NRPT heal goroutines started for this
+	// state by startup and by the monitor. Production never waits on it; tests join it
+	// after stopDNSIntercept so no goroutine outlives the test that started it.
+	workers sync.WaitGroup
 }
 
 // handbackAllowed reports whether ctrld may test external rule ruleName again, without
@@ -987,7 +991,7 @@ func (p *prog) startDNSInterceptLocked() error {
 				mainLog.Load().Error().Err(err).
 					Msg("DNS intercept: WFP setup failed while GP-managed NRPT is verified routing - DNS resolves through ctrld but hard-mode enforcement is OFF; retrying WFP in the background")
 				p.dnsInterceptState = state
-				go p.nrptHealthMonitor(state)
+				state.workers.Go(func() { p.nrptHealthMonitor(state) })
 				// The service start is still reported as failed (setDnsOK stays false in
 				// setDNS): a hard-mode process with no block filters must not read as a
 				// healthy start, even though name resolution works.
@@ -1033,12 +1037,12 @@ func (p *prog) startDNSInterceptLocked() error {
 	// keep it that way. They receive state directly, so this ordering is only about
 	// when the rest of ctrld may observe intercept mode as active.
 	p.dnsInterceptState = state
-	go p.nrptHealthMonitor(state)
+	state.workers.Go(func() { p.nrptHealthMonitor(state) })
 
 	owner, _ = state.nrptPolicyOwner()
 	if owner == nrptRuleOwnerCtrld {
 		// ctrld-owned policy keeps the existing asynchronous activation/heal path.
-		go p.nrptProbeAndHeal(state)
+		state.workers.Go(func() { p.nrptProbeAndHeal(state) })
 	}
 
 	if owner == nrptRuleOwnerGroupPolicy && !externalProbeOK {
@@ -2871,7 +2875,7 @@ func (p *prog) nrptHealthMonitor(state *wfpState) {
 				currentRule := p.nrptOps().findGPRule(state.listenerIP)
 				if currentRule == "" {
 					if p.activateCtrldNRPTFallback(state, "matching GP rule disappeared during health check") {
-						go p.nrptProbeAndHeal(state)
+						state.workers.Go(func() { p.nrptProbeAndHeal(state) })
 					}
 					continue
 				}
@@ -2896,7 +2900,7 @@ func (p *prog) nrptHealthMonitor(state *wfpState) {
 					// rule. No policy refresh, paramchange or cache flush here - see
 					// healBlockedLoopbackDNS.
 					if !p.healBlockedLoopbackDNS(state, "GP-managed NRPT rule present but not routing") {
-						go p.nrptProbeAndHeal(state)
+						state.workers.Go(func() { p.nrptProbeAndHeal(state) })
 					}
 				}
 				if p.repairMissingWFP(state) {
@@ -2927,7 +2931,7 @@ func (p *prog) nrptHealthMonitor(state *wfpState) {
 				}
 				if p.activateCtrldNRPTFallback(state, reason) {
 					state.nrptRecoveryLimiter.recordRecoveryFlow(time.Now(), p.cfg)
-					go p.nrptProbeAndHeal(state)
+					state.workers.Go(func() { p.nrptProbeAndHeal(state) })
 				} else if owner == nrptRuleOwnerNone && hardIntercept {
 					// Worth shouting about: hard mode keeps blocking outbound DNS
 					// whether or not NRPT redirects it, so a machine stuck here has no
@@ -2940,7 +2944,7 @@ func (p *prog) nrptHealthMonitor(state *wfpState) {
 
 			if !p.nrptOps().probe(state) {
 				mainLog.Load().Warn().Msg("DNS intercept: ctrld-owned NRPT rule present but probe failed, running heal cycle")
-				go p.nrptProbeAndHeal(state)
+				state.workers.Go(func() { p.nrptProbeAndHeal(state) })
 			} else {
 				state.nrptRecoveryLimiter.recordStableSuccess()
 			}

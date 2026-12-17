@@ -556,7 +556,20 @@ func writeMerlinHookUpdatesWith(
 	writeFile func(string, []byte, os.FileMode) error,
 ) error {
 	updates := make([]merlinHookUpdate, 0, len(paths))
+	seen := make(map[string]bool, len(paths))
 	for _, path := range paths {
+		// Some users symlink dnsmasq-sdn.postconf to dnsmasq.postconf so one
+		// script serves both. Both paths then name one file: write it once,
+		// or the second path's preflight check sees ctrld's own first write
+		// as a change by someone else and setup rolls back.
+		resolved, err := resolveMerlinHookPath(path)
+		if err != nil {
+			return err
+		}
+		if seen[resolved] {
+			continue
+		}
+		seen[resolved] = true
 		update, err := prepareMerlinHookUpdate(path, block)
 		if err != nil {
 			return err
@@ -581,6 +594,21 @@ func writeMerlinHookUpdatesWith(
 		written = append(written, update)
 	}
 	return nil
+}
+
+// resolveMerlinHookPath returns the file that a write to path would replace.
+// atomicWriteFile follows symlinks, so a symlinked hook resolves to its
+// target. A missing path resolves to itself. Hardlinks are not merged:
+// atomicWriteFile replaces by rename, so each linked name needs its own write.
+func resolveMerlinHookPath(path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if os.IsNotExist(err) {
+		return filepath.Clean(path), nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return resolved, nil
 }
 
 func rollbackMerlinHookUpdates(updates []merlinHookUpdate) error {

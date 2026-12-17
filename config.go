@@ -317,6 +317,9 @@ type UpstreamConfig struct {
 	// The caller should not access this field directly.
 	// Use IsDiscoverable instead.
 	Discoverable *bool `mapstructure:"discoverable" toml:"discoverable"`
+	// The caller should not access this field directly.
+	// Use AllowsOSFallback instead.
+	OSFallback *bool `mapstructure:"os_fallback" toml:"os_fallback,omitempty"`
 
 	g           singleflight.Group
 	rebootstrap atomic.Int64
@@ -481,6 +484,16 @@ func (uc *UpstreamConfig) UpstreamSendClientInfo() bool {
 		}
 	}
 	return false
+}
+
+// AllowsOSFallback reports whether a query that this upstream failed may be
+// retried through the OS resolver. It is true unless the configuration sets
+// os_fallback = false.
+func (uc *UpstreamConfig) AllowsOSFallback() bool {
+	if uc == nil || uc.OSFallback == nil {
+		return true
+	}
+	return *uc.OSFallback
 }
 
 // IsDiscoverable reports whether the upstream can be used for PTR discovery.

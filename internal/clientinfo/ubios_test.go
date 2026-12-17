@@ -63,3 +63,37 @@ func Test_ubiosDiscover_storeDevices(t *testing.T) {
 		t.Log(err)
 	}
 }
+
+func Test_ubiosDiscover_storeDevices_lastRecordWins(t *testing.T) {
+	ud := &ubiosDiscover{}
+	r := strings.NewReader(`{"mac":"AA:BB:CC:00:00:11","name":"U6 Pro"}
+{"mac":"aa:bb:cc:00:00:11","name":"Office AP"}
+`)
+	if err := ud.storeDevices(r); err != nil {
+		t.Fatal(err)
+	}
+	if got := ud.LookupHostnameByMac("aa:bb:cc:00:00:11"); got != "Office AP" {
+		t.Fatalf("got %q, want %q", got, "Office AP")
+	}
+}
+
+func Test_ubiosDiscover_storeDevices_keepsNamesBeforeBadLine(t *testing.T) {
+	ud := &ubiosDiscover{}
+	r := strings.NewReader(`{"mac":"aa:bb:cc:00:00:10","name":"USW Lite 8"}
+{"mac":"aa:bb:cc:00:00:11","name":"U6 Pro"}
+{"mac":"aa:bb:cc:00:00:11","name":"Office AP"}
+Type "it" for more
+{"mac":"aa:bb:cc:00:00:12","name":"after garbage"}
+`)
+	if err := ud.storeDevices(r); err == nil {
+		t.Fatal("storeDevices() error = nil, want decode error")
+	}
+	for mac, want := range map[string]string{
+		"aa:bb:cc:00:00:10": "USW Lite 8",
+		"aa:bb:cc:00:00:11": "Office AP",
+	} {
+		if got := ud.LookupHostnameByMac(mac); got != want {
+			t.Errorf("LookupHostnameByMac(%q) = %q, want %q", mac, got, want)
+		}
+	}
+}

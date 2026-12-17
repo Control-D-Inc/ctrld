@@ -842,7 +842,11 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 	// it fails if none answer; otherwise it falls back to the VPN resolvers and
 	// the network's LAN nameservers, never to the public nameservers the bypass
 	// may use.
-	if dnsIntercept && p.recoveryBypass.Load() && !p.internalDomainExplicitUpstreams(req.ufr.upstreams) {
+	//
+	// Nor does a query that only upstreams set with os_fallback = false serve:
+	// such an upstream is never to be replaced by the OS resolver, so the query
+	// goes to it and gets SERVFAIL if it does not answer.
+	if dnsIntercept && p.recoveryBypass.Load() && !p.internalDomainExplicitUpstreams(req.ufr.upstreams) && !p.noOSFallbackUpstreams(req.ufr.upstreams) {
 		ctrld.Log(ctx, mainLog.Load().Debug(), "Recovery bypass active: forwarding to OS resolver")
 		// The bypass runs before rule handling, so an Active Directory name
 		// needs its LAN mark here too, or it races the domain controller
@@ -916,6 +920,11 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 	// 3. Try private resolver.
 	// 4. Try remote upstream.
 	isLanOrPtrQuery := false
+	// lanStage is how many upstreams at the head of the list are the LAN
+	// stage of a LAN/PTR lookup. A negative answer there moves on to the next
+	// upstream; past it, the first remote upstream's answer is served, so an
+	// unanswered private PTR does not go to every remote upstream (#796).
+	lanStage := 0
 	// lanHostnameQuery marks a LAN hostname lookup that may take the NetBIOS/mDNS
 	// fallback when the OS resolver answers NXDOMAIN (issue #674).
 	lanHostnameQuery := false
@@ -940,6 +949,21 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 		upstreams = []string{upstreamOS}
 		upstreamConfigs = []*ctrld.UpstreamConfig{osUpstreamConfig}
 		ctx = ctrld.LanQueryCtx(ctx)
+		// With no nameserver of the network to ask, there is no DNS64
+		// resolver, so the network has no NAT64 prefix: answer that, as
+		// Control D did before the lookup went to the network (#801). A
+		// SERVFAIL would log a failure for every lookup, and some clients
+		// treat it as a DNS outage. Right after a network change the
+		// nameservers may not be read yet; the lookup then fails as before,
+		// and the stale-resolver handling below drops it so the host retries.
+		if !osResolverHasNetworkNameserversFn() && !p.osResolverStale() {
+			ctrld.Log(ctx, mainLog.Load().Debug(), "NAT64 prefix discovery lookup, no network nameservers; answering no NAT64 prefix")
+			answer := new(dns.Msg)
+			answer.SetReply(req.msg)
+			answer.RecursionAvailable = true
+			res.answer = answer
+			return res
+		}
 		ctrld.Log(ctx, mainLog.Load().Debug(), "NAT64 prefix discovery lookup, using upstreams: %v", upstreams)
 	} else if req.ufr.matched && !req.ufr.networkBound {
 		ctrld.Log(ctx, mainLog.Load().Debug(), "%s, %s, %s -> %v", req.ufr.matchedPolicy, req.ufr.matchedNetwork, req.ufr.matchedRule, upstreams)
@@ -970,7 +994,9 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 				res.clientInfo = true
 				return res
 			}
+			remote := len(upstreams)
 			upstreams, upstreamConfigs = p.upstreamsAndUpstreamConfigForPtr(upstreams, upstreamConfigs)
+			lanStage = len(upstreams) - remote
 			ctx = ctrld.LanQueryCtx(ctx)
 			ctrld.Log(ctx, mainLog.Load().Debug(), "private PTR lookup, using upstreams: %v", upstreams)
 		case isLanHostnameQuery(req.msg):
@@ -983,6 +1009,7 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 			}
 			upstreams = []string{upstreamOS}
 			upstreamConfigs = []*ctrld.UpstreamConfig{osUpstreamConfig}
+			lanStage = len(upstreams)
 			ctx = ctrld.LanQueryCtx(ctx)
 			ctrld.Log(ctx, mainLog.Load().Debug(), "lan hostname lookup, using upstreams: %v", upstreams)
 		case req.ufr.networkBound:
@@ -1223,8 +1250,72 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 	// answers, so a name nobody resolves gets a real negative answer.
 	internalFallback := p.internalDomainFallbackUpstreams(upstreams)
 	var internalNegative *dns.Msg
+	// serveAnswer serves answer from upstreams[n]. store is false for an answer
+	// that must not be served from the cache in place of asking the
+	// upstreams again.
+	serveAnswer := func(n int, upstreamConfig *ctrld.UpstreamConfig, answer *dns.Msg, store bool) *proxyResponse {
+		// The NXDOMAIN is where Windows would have tried NetBIOS and mDNS,
+		// had Intercept mode's NRPT rule not stopped it (issue #674).
+		if lanHostnameQuery && answer.Rcode == dns.RcodeNameError && upstreams[n] == upstreamOS {
+			if fallback := p.lanNameFallbackAnswer(ctx, req.msg); fallback != nil {
+				answer = fallback
+			}
+		}
+
+		if vpnRouteUnreachable && isNegativeAnswer(answer) {
+			return p.holdVPNRouteNegative(ctx, req, upstreams, upstreams[n], answer)
+		}
+
+		// set compression, as it is not set by default when unpacking
+		answer.Compress = true
+
+		if cacheable && store {
+			p.addCachedResponse(dnscache.NewKey(req.msg, upstreams[n]), answer)
+			ctrld.Log(ctx, mainLog.Load().Debug(), "add cached response")
+		}
+		hostname := ""
+		if req.ci != nil {
+			hostname = req.ci.Hostname
+		}
+		// DNS64 synthesis for IPv6-only networks without CLAT: applied to the
+		// policy-approved answer only, using the same upstream for the companion
+		// A resolution. No-op unless the network state requires it.
+		var synthesizedPrefix netip.Prefix
+		answer, synthesizedPrefix = p.maybeDNS64(ctx, req.msg, answer, func(aReq *dns.Msg) *dns.Msg {
+			key := dnscache.NewKey(aReq, upstreams[n])
+			if cacheable {
+				if cachedValue := cache.Get(key); cachedValue != nil {
+					now := time.Now()
+					if cachedValue.Expire.After(now) {
+						cached := cachedValue.Msg.Copy()
+						ctrld.SetCacheReply(cached, aReq, cached.Rcode)
+						setCachedAnswerTTL(cached, now, cachedValue.Expire)
+						return cached
+					}
+				}
+			}
+			resolved := resolve(upstreams[n], upstreamConfig, aReq)
+			if cacheable && resolved != nil && sameQuestion(aReq, resolved) {
+				p.addCachedResponse(key, resolved)
+			}
+			return resolved
+		})
+		if cacheable && synthesizedPrefix.IsValid() {
+			p.addCachedResponse(dns64CacheKey(req.msg, upstreams[n], synthesizedPrefix), answer)
+			ctrld.Log(ctx, mainLog.Load().Debug(), "dns64: add cached response variant")
+		}
+		ctrld.Log(ctx, mainLog.Load().Info(), "REPLY: %s -> %s (%s): %s", upstreams[n], req.ufr.srcAddr, hostname, dns.RcodeToString[answer.Rcode])
+		res.answer = answer
+		res.upstream = upstreamConfig.Endpoint
+		return res
+	}
 	// tryUpstreams returns nil when no upstream produced an answer to serve.
 	tryUpstreams := func() *proxyResponse {
+		// failoverAnswer is the last answer passed over for a failover rcode.
+		// When no later upstream answers, it is served: it is a real answer
+		// (a Control D block can be REFUSED), not an outage (issue #795).
+		var failoverAnswer *dns.Msg
+		failoverN := -1
 		for n, upstreamConfig := range upstreamConfigs {
 			if upstreamConfig == nil {
 				continue
@@ -1273,14 +1364,19 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 					upstreams[n], questionString(req.msg), questionString(answer))
 				continue
 			}
-			// We are doing LAN/PTR lookup using private resolver, so always process next one.
-			// Except for the last, we want to send response instead of saying all upstream failed.
-			if answer.Rcode != dns.RcodeSuccess && isLanOrPtrQuery && n != len(upstreamConfigs)-1 {
+			// A LAN/PTR lookup moves on from a negative answer of the LAN stage
+			// (private resolver, local upstreams) to the next upstream. The
+			// first remote upstream's answer is served: a public resolver does
+			// not know a private address, so asking the others only sends the
+			// LAN address to more third parties (#796). The last upstream's
+			// answer is always served instead of saying all upstreams failed.
+			if answer.Rcode != dns.RcodeSuccess && isLanOrPtrQuery && n < lanStage && n != len(upstreamConfigs)-1 {
 				ctrld.Log(ctx, mainLog.Load().Debug(), "no response from %s, process to next upstream", upstreams[n])
 				continue
 			}
 			if answer.Rcode != dns.RcodeSuccess && len(upstreamConfigs) > 1 && containRcode(req.failoverRcodes, answer.Rcode) {
 				ctrld.Log(ctx, mainLog.Load().Debug(), "failover rcode matched, process to next upstream")
+				failoverAnswer, failoverN = answer, n
 				continue
 			}
 			if internalFallback && internalDomainFallbackRcode(answer.Rcode) {
@@ -1289,61 +1385,14 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 				internalNegative = betterInternalDomainNegative(internalNegative, answer)
 				continue
 			}
-
-			// The NXDOMAIN is where Windows would have tried NetBIOS and mDNS,
-			// had Intercept mode's NRPT rule not stopped it (issue #674).
-			if lanHostnameQuery && answer.Rcode == dns.RcodeNameError && upstreams[n] == upstreamOS {
-				if fallback := p.lanNameFallbackAnswer(ctx, req.msg); fallback != nil {
-					answer = fallback
-				}
-			}
-
-			if vpnRouteUnreachable && isNegativeAnswer(answer) {
-				return p.holdVPNRouteNegative(ctx, req, upstreams, upstreams[n], answer)
-			}
-
-			// set compression, as it is not set by default when unpacking
-			answer.Compress = true
-
-			if cacheable {
-				p.addCachedResponse(dnscache.NewKey(req.msg, upstreams[n]), answer)
-				ctrld.Log(ctx, mainLog.Load().Debug(), "add cached response")
-			}
-			hostname := ""
-			if req.ci != nil {
-				hostname = req.ci.Hostname
-			}
-			// DNS64 synthesis for IPv6-only networks without CLAT: applied to the
-			// policy-approved answer only, using the same upstream for the companion
-			// A resolution. No-op unless the network state requires it.
-			var synthesizedPrefix netip.Prefix
-			answer, synthesizedPrefix = p.maybeDNS64(ctx, req.msg, answer, func(aReq *dns.Msg) *dns.Msg {
-				key := dnscache.NewKey(aReq, upstreams[n])
-				if cacheable {
-					if cachedValue := cache.Get(key); cachedValue != nil {
-						now := time.Now()
-						if cachedValue.Expire.After(now) {
-							cached := cachedValue.Msg.Copy()
-							ctrld.SetCacheReply(cached, aReq, cached.Rcode)
-							setCachedAnswerTTL(cached, now, cachedValue.Expire)
-							return cached
-						}
-					}
-				}
-				resolved := resolve(upstreams[n], upstreamConfig, aReq)
-				if cacheable && resolved != nil && sameQuestion(aReq, resolved) {
-					p.addCachedResponse(key, resolved)
-				}
-				return resolved
-			})
-			if cacheable && synthesizedPrefix.IsValid() {
-				p.addCachedResponse(dns64CacheKey(req.msg, upstreams[n], synthesizedPrefix), answer)
-				ctrld.Log(ctx, mainLog.Load().Debug(), "dns64: add cached response variant")
-			}
-			ctrld.Log(ctx, mainLog.Load().Info(), "REPLY: %s -> %s (%s): %s", upstreams[n], req.ufr.srcAddr, hostname, dns.RcodeToString[answer.Rcode])
-			res.answer = answer
-			res.upstream = upstreamConfig.Endpoint
-			return res
+			return serveAnswer(n, upstreamConfigs[n], answer, true)
+		}
+		// An Internal Domain in fallback mode keeps its own network fallback.
+		// The answer is not cached: under the last upstream's key, a cache
+		// hit would serve it without asking the earlier upstreams again.
+		if failoverAnswer != nil && !internalFallback {
+			ctrld.Log(ctx, mainLog.Load().Debug(), "every upstream answered with a failover rcode; serving the last answer from %s", upstreams[failoverN])
+			return serveAnswer(failoverN, upstreamConfigs[failoverN], failoverAnswer, false)
 		}
 		return nil
 	}
@@ -1404,8 +1453,13 @@ func (p *prog) proxy(ctx context.Context, req *proxyRequest) *proxyResponse {
 	// already tried the VPN resolvers and the network's LAN nameservers above.
 	// The recovery flow exists for the loss of general DNS, not for one
 	// unavailable internal server, so it is not started either.
+	//
+	// The same holds for a query that only upstreams set with
+	// os_fallback = false serve (see noOSFallbackUpstreams).
 	if p.internalDomainExplicitUpstreams(upstreams) {
 		ctrld.Log(ctx, mainLog.Load().Debug(), "internal domain resolvers unreachable; not using the OS resolver catch all")
+	} else if p.noOSFallbackUpstreams(upstreams) {
+		ctrld.Log(ctx, mainLog.Load().Debug(), "upstreams set with os_fallback = false unreachable; not using the OS resolver catch all")
 	} else if p.leakOnUpstreamFailure() {
 		if p.upstreamMonitorNow().countHealthy(upstreams) == 0 {
 			p.recoveryCancelMu.Lock()
@@ -2262,13 +2316,16 @@ func isSrvLanLookup(m *dns.Msg) bool {
 	return q.Qtype == dns.TypeSRV && isLanHostname(q.Name)
 }
 
-// isLanHostname reports whether name is a LAN hostname.
+// isLanHostname reports whether name is a LAN hostname. home.arpa is the
+// RFC 8375 domain for home networks: it has meaning only on the local network,
+// and the public DNS answers NXDOMAIN for it.
 func isLanHostname(name string) bool {
 	name = strings.TrimSuffix(name, ".")
 	return !strings.Contains(name, ".") ||
 		strings.HasSuffix(name, ".domain") ||
 		strings.HasSuffix(name, ".lan") ||
-		strings.HasSuffix(name, ".local")
+		strings.HasSuffix(name, ".local") ||
+		strings.HasSuffix(name, ".home.arpa")
 }
 
 // ipv4ServiceContinuityPrefix is the RFC 7335 IPv4 Service Continuity Prefix

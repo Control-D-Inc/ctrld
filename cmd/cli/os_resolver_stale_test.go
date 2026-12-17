@@ -148,6 +148,8 @@ func TestStaleOSResolverHoldsNAT64Discovery(t *testing.T) {
 				return staleTestResolver{os: uc.Name == osUpstreamConfig.Name, osAnswers: tc.osAnswers}, nil
 			}
 			queryRecoveryFn = func(*prog, RecoveryReason) {}
+			// The network's nameservers are known; they fail to answer.
+			stubNetworkNameservers(t, true)
 			if tc.stale {
 				p.markOSResolverStale()
 			}

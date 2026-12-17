@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"testing"
@@ -75,6 +76,7 @@ func TestNAT64DiscoveryUsesOSResolver(t *testing.T) {
 			p.lanLoopGuard = newLoopGuard()
 			p.ptrLoopGuard = newLoopGuard()
 			t.Cleanup(func() { p.querySampler.closeExpired(time.Now().Add(querySampleWindow)) })
+			stubNetworkNameservers(t, true)
 			var mu sync.Mutex
 			var asked []string
 			oldResolver := newResolverFn
@@ -116,4 +118,89 @@ func TestNAT64DiscoveryUsesOSResolver(t *testing.T) {
 			}
 		})
 	}
+}
+
+// stubNetworkNameservers sets whether the OS resolver holds a nameserver of
+// the network.
+func stubNetworkNameservers(t *testing.T, have bool) {
+	t.Helper()
+	old := osResolverHasNetworkNameserversFn
+	t.Cleanup(func() { osResolverHasNetworkNameserversFn = old })
+	osResolverHasNetworkNameserversFn = func() bool { return have }
+}
+
+// With no nameserver of the network, the discovery lookup has no DNS64
+// resolver to reach, so the network has no NAT64 prefix. ctrld answers that,
+// NOERROR with no address, as Control D did before the lookup went to the
+// network, instead of a SERVFAIL for every lookup (#801). Right after a
+// network change the nameservers may not be read yet: the lookup then still
+// goes to the OS resolver, and a failure is dropped so the host retries.
+func TestNAT64DiscoveryWithoutNetworkNameservers(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		stale    bool
+		wantSent bool
+		wantDrop bool
+	}{
+		{"no network nameservers", false, false, false},
+		{"nameservers not read since a network change", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			captureDebugMainLog(t)
+			noLeak := false
+			cfg := &ctrld.Config{
+				Service: ctrld.ServiceConfig{LeakOnUpstreamFailure: &noLeak},
+				Upstream: map[string]*ctrld.UpstreamConfig{
+					"0": {Name: "control d", Type: ctrld.ResolverTypeDOH, Endpoint: "https://192.0.2.1/dns-query", Timeout: 100},
+				},
+			}
+			p := &prog{cfg: cfg, um: newUpstreamMonitor(cfg)}
+			p.um.after = func(time.Duration, func()) {}
+			p.lanLoopGuard = newLoopGuard()
+			p.ptrLoopGuard = newLoopGuard()
+			t.Cleanup(func() { p.querySampler.closeExpired(time.Now().Add(querySampleWindow)) })
+			stubNetworkNameservers(t, false)
+			if tc.stale {
+				p.markOSResolverStale()
+			}
+			var mu sync.Mutex
+			var asked []string
+			oldResolver := newResolverFn
+			t.Cleanup(func() { newResolverFn = oldResolver })
+			newResolverFn = func(uc *ctrld.UpstreamConfig) (ctrld.Resolver, error) {
+				mu.Lock()
+				asked = append(asked, uc.Name)
+				mu.Unlock()
+				return failingResolver{}, nil
+			}
+			msg := new(dns.Msg)
+			msg.SetQuestion("ipv4only.arpa.", dns.TypeAAAA)
+			ufr := &upstreamForResult{upstreams: []string{upstreamPrefix + "0"}, srcAddr: "127.0.0.1:5353"}
+
+			res := p.proxy(context.Background(), &proxyRequest{msg: msg, ufr: ufr})
+
+			if sent := len(asked) > 0; sent != tc.wantSent {
+				t.Fatalf("asked %v, want sent = %v", asked, tc.wantSent)
+			}
+			if tc.wantDrop {
+				if !res.drop {
+					t.Fatalf("answer = %v, want the lookup dropped", res.answer)
+				}
+				return
+			}
+			if res.answer == nil || res.answer.Rcode != dns.RcodeSuccess || len(res.answer.Answer) != 0 {
+				t.Fatalf("answer = %v, want NOERROR with no address", res.answer)
+			}
+			if !res.answer.Response || res.answer.Id != msg.Id {
+				t.Fatalf("answer = %v, want a reply to the query", res.answer)
+			}
+		})
+	}
+}
+
+// failingResolver fails every query before it is sent.
+type failingResolver struct{}
+
+func (failingResolver) Resolve(context.Context, *dns.Msg) (*dns.Msg, error) {
+	return nil, errors.New("dial udp: connect: invalid argument")
 }

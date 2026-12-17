@@ -38,6 +38,23 @@ func setResolvConf(iface *net.Interface, ns []netip.Addr) error {
 	return r.SetDNS(oc)
 }
 
+// releaseResolvConf puts back the /etc/resolv.conf that ctrld backed up, when
+// ctrld's own file is still in place. It changes nothing otherwise.
+func releaseResolvConf() {
+	r, err := newLoopbackOSConfigurator()
+	if err != nil {
+		mainLog.Load().Debug().Err(err).Msg("could not check /etc/resolv.conf for a file left by ctrld")
+		return
+	}
+	defer r.Close()
+	if r.Mode() != "direct" {
+		return
+	}
+	if err := r.SetDNS(dns.OSConfig{}); err != nil {
+		mainLog.Load().Warn().Err(err).Msg("could not restore /etc/resolv.conf left by ctrld")
+	}
+}
+
 // shouldWatchResolvconf reports whether ctrld should watch changes to resolv.conf file with given OS configurator.
 func shouldWatchResolvconf() bool {
 	r, err := newLoopbackOSConfigurator()
