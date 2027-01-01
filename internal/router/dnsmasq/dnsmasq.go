@@ -67,7 +67,7 @@ case "$ctrld_cmd" in
 esac
 if [ "$ctrld_running" -eq 1 ]; then
   pc_delete "servers-file" "$config_file"           # no WAN DNS settings
-  pc_append "no-resolv" "$config_file"              # do not read /etc/resolv.conf
+  grep -qx "no-resolv" "$config_file" || pc_append "no-resolv" "$config_file"
   # use ctrld as upstream
   pc_delete "server=" "$config_file"
   {{- range .Upstreams}}
